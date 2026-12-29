@@ -19,7 +19,7 @@ There was also a practical problem during development. Both options require clou
 
 ## Decision
 
-Define a `DatabaseBackend` ABC in `database/base.py` with seven abstract methods — `create_case`, `get_case`, `list_cases`, `update_case`, `soft_delete`, `batch_import`, `get_stats` — and implement it twice, in `database/dynamodb.py` and `database/firestore.py`.
+Define a `DatabaseBackend` ABC in `database/base.py` with seven abstract methods — `create_case`, `get_case`, `list_cases`, `update_case`, `soft_delete`, `batch_import`, `get_stats` — and implement it twice, in `database/dynamodb.py` and `database/firestore.py`. (Later a third, `database/memory.py`, was added, and the filters, paging and dashboard numbers moved into `base.py`, so that the backends cannot drift apart on them.)
 
 The interface deliberately traffics in domain types, not vendor types. `list_cases()` takes a `CaseFilters` object and returns a `CasePage` with `items`, `cursor` and `total`. Neither the API layer nor the models know what a DynamoDB `LastEvaluatedKey` or a Firestore `DocumentSnapshot` is. Cursor pagination is exposed as an opaque string because both stores can express it, even though they express it differently underneath.
 
@@ -43,4 +43,4 @@ Backend selection is one setting: `CF_DATABASE_BACKEND=dynamodb|firestore`.
 **Neutral**
 
 - The two backends are not performance-equivalent and the abstraction hides that. The same `list_cases()` call can be a cheap indexed query on one and a scan on the other. The interface makes them look alike; the bill does not
-- No integration tests exercise either implementation against a real store. The abstraction is only verified at the unit level, so drift between the two is possible
+- At the time, no tests ran either implementation. Since then one set of contract tests runs on memory, on DynamoDB (through moto, a stand-in) and, when a project is given, on real Firestore

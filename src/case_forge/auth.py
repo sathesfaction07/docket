@@ -27,6 +27,11 @@ def is_admin(user: str) -> bool:
     return user in settings.admin_list
 
 
+def known_users() -> list[str]:
+    """Everyone who can sign in, so a case is never handed to somebody who cannot open it."""
+    return sorted({*settings.token_map.values(), *filter(None, [settings.local_user])})
+
+
 def can_modify(user: str, case_assignee: str) -> bool:
     return is_admin(user) or user == case_assignee
 

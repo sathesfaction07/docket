@@ -2,7 +2,17 @@ import logging
 from datetime import UTC, datetime
 
 from ..models import Case, CaseFilters
-from .base import BatchResult, CasePage, DashboardStats, DatabaseBackend, VersionConflictError
+from .base import (
+    BatchResult,
+    CasePage,
+    DashboardStats,
+    DatabaseBackend,
+    VersionConflictError,
+    make_page,
+    make_stats,
+)
+
+BATCH = 400  # Firestore takes at most 500 writes in one commit
 
 logger = logging.getLogger("case_forge")
 
@@ -37,23 +47,14 @@ class FirestoreBackend(DatabaseBackend):
         # and paging happen here instead, which reads every matching case per page: fine at
         # this tool's scale (thousands of cases); beyond that, deploy composite indexes and
         # push order_by/limit back into the query.
-        query = self.collection.where("is_deleted", "==", False)
+        query = self.collection.where("is_deleted", "==", filters.deleted)
         if filters.assignee:
             query = query.where("assignee", "==", filters.assignee)
         if filters.category:
             query = query.where("category", "==", filters.category)
         if filters.status:
             query = query.where("status", "in", [s.value for s in filters.status])
-        if filters.is_high_value is not None:
-            query = query.where("gms.is_high_value", "==", filters.is_high_value)
-
-        matched = [case for doc in query.stream() if _keep(case := Case(**doc.to_dict()), filters)]
-        matched.sort(key=lambda c: c.created_at, reverse=True)
-        start = int(filters.cursor) if filters.cursor else 0
-        page = matched[start : start + filters.page_size]
-        end = start + len(page)
-        cursor = str(end) if end < len(matched) else None
-        return CasePage(items=page, cursor=cursor, total=len(matched))
+        return make_page((Case(**doc.to_dict()) for doc in query.stream()), filters)
 
     def _conditional_update(self, case_id: str, fields: dict, expected_version: int) -> dict:
         """Read-check-write inside a Firestore transaction. Firestore retries the transaction
@@ -95,73 +96,23 @@ class FirestoreBackend(DatabaseBackend):
         return True
 
     def batch_import(self, cases: list[Case]) -> BatchResult:
-        errors = []
+        errors: list[dict] = []
         created = 0
-        batch = self.db.batch()
-
-        for i, case in enumerate(cases):
+        for start in range(0, len(cases), BATCH):
+            chunk = cases[start : start + BATCH]
+            batch = self.db.batch()
+            for case in chunk:
+                batch.set(self.collection.document(case.case_id), case.model_dump())
             try:
-                ref = self.collection.document(case.case_id)
-                batch.set(ref, case.model_dump())
-                created += 1
-                if (i + 1) % 500 == 0:
-                    batch.commit()
-                    batch = self.db.batch()
+                batch.commit()
             except Exception as e:
-                errors.append({"case_id": case.case_id, "error": str(e)})
-
-        batch.commit()
+                logger.exception("Batch import: one batch failed")
+                errors += [{"case_id": c.case_id, "error": f"not saved: {e}"} for c in chunk]
+            else:
+                created += len(chunk)  # a commit is all or nothing
         logger.info(f"Batch import: {created} created, {len(errors)} errors")
         return BatchResult(created=created, errors=errors)
 
     def get_stats(self) -> DashboardStats:
-        docs = list(self.collection.where("is_deleted", "==", False).stream())
-        today = datetime.now(UTC).strftime("%Y-%m-%d")
-        open_statuses = {"NEW", "IN_PROGRESS", "UNDER_REVIEW", "REOPENED"}
-
-        total_open = 0
-        high_value_open = 0
-        resolved_today = 0
-        created_today = 0
-        by_status = {}
-        by_category = {}
-
-        for doc in docs:
-            data = doc.to_dict()
-            status = data.get("status", "")
-            if status in open_statuses:
-                total_open += 1
-                if data.get("gms", {}).get("is_high_value"):
-                    high_value_open += 1
-            if status == "RESOLVED" and data.get("updated_at", "").startswith(today):
-                resolved_today += 1
-            if data.get("created_at", "").startswith(today):
-                created_today += 1
-            by_status[status] = by_status.get(status, 0) + 1
-            cat = data.get("category", "unknown")
-            by_category[cat] = by_category.get(cat, 0) + 1
-
-        return DashboardStats(
-            total_open=total_open,
-            resolved_today=resolved_today,
-            created_today=created_today,
-            high_value_open=high_value_open,
-            by_status=by_status,
-            by_category=by_category,
-        )
-
-
-def _keep(case: Case, filters: CaseFilters) -> bool:
-    """The filters Firestore cannot apply from single-field indexes."""
-    if filters.product_id and filters.product_id.lower() not in case.product_id.lower():
-        return False
-    if (
-        filters.description_contains
-        and filters.description_contains.lower() not in case.description.lower()
-    ):
-        return False
-    if filters.marketplace and filters.marketplace not in case.marketplace:
-        return False
-    if filters.created_after and case.created_at < filters.created_after:
-        return False
-    return not (filters.created_before and case.created_at > filters.created_before)
+        docs = self.collection.where("is_deleted", "==", False).stream()
+        return make_stats(Case(**doc.to_dict()) for doc in docs)

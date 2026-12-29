@@ -1,6 +1,6 @@
 # Docket
 
-Case lifecycle management for compliance operations. Tracks products through investigation states, computes Trailing 4-Week GMS to flag high-value listings, enforces per-user ownership (admin vs user) with each request identified by its own bearer token, and keeps every open browser in sync: changes are pushed live, and concurrent edits are version-checked so none is silently lost. Storage switches at runtime between DynamoDB (AWS), Firestore (Google Cloud), and an in-memory backend that needs no cloud account.
+Case lifecycle management for compliance operations. Tracks products through investigation states, adds up the four-week sales figures a person or a file enters (T4W GMS) to flag high-value listings, enforces per-user ownership (admin vs user) with each request identified by its own bearer token, and keeps every open browser in sync: changes are pushed live, and concurrent edits are version-checked so none is silently lost. Storage switches at runtime between DynamoDB (AWS), Firestore (Google Cloud), and an in-memory backend that needs no cloud account.
 
 **Engagement readout:** [ENGAGEMENT.md](ENGAGEMENT.md) describes how this would be scoped, proven and rolled out for a customer, including what is not yet measured.
 
@@ -18,8 +18,11 @@ A compliance team handles hundreds of product cases weekly. Each case has a prod
 
 ```
 GMS = (shipped_units × unit_price) + shipping_charge + gift_wrap_charge 
-      + price_discount + shipping_discount + gift_wrap_discount
+      - price_discount - shipping_discount - gift_wrap_discount
 ```
+
+A discount always lowers the total, entered as `50` or as `-50`. Docket adds up the figures it is
+given; it does not look up sales or check that they cover four weeks.
 
 If GMS ≥ $1,000 the case is flagged HIGH VALUE — visually distinct in the UI (gold border, badge) and filterable.
 
@@ -35,15 +38,18 @@ Every transition is recorded: who, when, from what state to what state.
 - Every request is identified by its own bearer token (`Authorization: Bearer <token>`), mapped to a user by `CF_API_TOKENS`. Requests without a valid token get `401`.
 - Assignee, author and audit fields are set from that per-request user, never from the server process
 - Single-user local mode: `CF_LOCAL_USER=alice` lets requests with *no* token act as `alice`. `setup.sh` uses this by default and binds to `127.0.0.1`; never enable it on a shared host
-- Admin: can view, edit, delete any case
-- User: can view/search/export everything, but can only edit/delete their own cases
+- Admin: can view, edit, delete any case, and see deleted cases with who deleted them (`GET /api/deleted`)
+- User: can view/search/export everything and add a note to any case, but can only edit, move, hand over or delete their own cases
+- The person who creates a case is its assignee until they (or an admin) hand it to someone else who can sign in
 
 **Immutability rules:**
 - Product ID cannot be changed after creation (only the whole case can be deleted)
 - Notes are append-only (no editing/deleting past notes)
 - Every field edit is tracked: old value, new value, who changed it, when
 
-**Search:** All cases are searchable by any combination of: Product ID (partial), Assignee, Category, Marketplace, Status, High Value flag, Description (contains). Filters combine with AND logic.
+**Search:** All cases are searchable by any combination of: Product ID (partial), Assignee, Category, Marketplace, Status, High Value flag, Description (contains). Filters combine with AND logic. The page shows the newest 50 cases, says how many there are, and loads more on request; the export uses the same filters and holds every match.
+
+**What is refused:** an empty product ID, description or marketplace, a category that is not in the list, negative units, prices or charges. An import saves the good rows and names each refused row by its line in the file. Importing the same file twice creates the cases twice.
 
 ---
 
@@ -152,7 +158,9 @@ CF_DATABASE_BACKEND=memory CF_API_TOKENS='tok-alice:alice,tok-bob:bob' \
 python -m http.server 3000 --directory frontend
 ```
 
-Open `http://localhost:3000` in two browser windows and sign in as `tok-alice` in one and `tok-bob` in the other. The token is kept per tab, so the two windows really are two people. Change a case in one and watch the other.
+(On Windows, use Git Bash for these commands.) The page looks for the API on port 8000 of the machine that served it; for another address, fill in `<meta name="docket-api">` in `frontend/index.html`.
+
+Open `http://localhost:3000` in two browser windows and sign in as `tok-alice` in one and `tok-bob` in the other. The token is kept in that tab only, so the two windows really are two people. Change a case in one and watch the other.
 
 ```bash
 # DynamoDB
@@ -160,7 +168,7 @@ CF_DATABASE_BACKEND=dynamodb CF_ADMIN_USERS=alice \
   CF_API_TOKENS='tok-alice:alice,tok-bob:bob' uvicorn case_forge.api:app --port 8000
 
 # Firestore
-pip install "docket[firestore]"
+pip install -e ".[firestore]"
 CF_DATABASE_BACKEND=firestore CF_GCP_PROJECT=my-project \
   CF_API_TOKENS='tok-alice:alice' uvicorn case_forge.api:app --port 8000
 ```
@@ -189,6 +197,12 @@ curl -X POST localhost:8000/api/cases/{id}/status -H 'If-Match: "v4"' -d '{"new_
 
 # Add note (append-only; never needs If-Match)
 curl -X POST localhost:8000/api/cases/{id}/notes -d '{"text":"Contacted merchant, awaiting response"}'
+
+# Hand over to somebody who can sign in (owner or admin)
+curl -X PATCH localhost:8000/api/cases/{id} -d '{"assignee":"bob"}'
+
+# Deleted cases, who deleted them and when (admin)
+curl localhost:8000/api/deleted
 
 # Delete (soft)
 curl -X DELETE localhost:8000/api/cases/{id} -H 'If-Match: "v5"'
@@ -222,11 +236,27 @@ pytest tests/ --cov=src
 | `test_identity.py` | Per-request identity through the API: missing or forged tokens, one user acting on another's case |
 | `test_backends.py` | The storage contract, run against the in-memory backend **and** DynamoDB (via moto, which evaluates condition expressions): version increments, stale writes refused with the current case, no upserts, legacy items without a version, and the high-value filter and count |
 | `test_events.py` | The feed: replay of exactly the missed events, resync on restart or eviction, backpressure, heartbeats, presence, cross-thread publishing |
+| `test_found_by_reading.py` | The faults in "Found later" below |
 | `test_live_api.py` | Multi-user behaviour through HTTP: ETags and `If-Match`, deterministic races injected between read and write, real threaded contention with a control run, and the event each write announces |
 
 Firestore runs the same contract against a real project when `CF_TEST_FIRESTORE_PROJECT` is set (each test uses a fresh collection and deletes it); CI has no Google credentials, so it skips them. The first real run found that every list query failed on a fresh database: the query sorted with `order_by(created_at)`, which Firestore only allows with a composite index per filter combination, and none were shipped. Listing now sends only equality filters to Firestore and sorts and pages in Python, so it works on any new database with nothing to deploy.
 
 **Found in the browser, not by the tests.** The first version of the edit form sent `If-Match` with the version on screen at save time. Because live updates keep the screen current, a change made while you were typing advanced that version, and the save went through over it. The unit tests could not see this because they have no live screen. It surfaced while driving two sessions against one case. The fix was to pin the version an edit started from, and that is now how the UI behaves.
+
+**Found later.** In December 2026 the code was read again and the page used by hand. All 105 tests had passed while these were wrong. Each server fault now has a test that failed before; the page itself was checked by hand in a browser.
+
+| What went wrong | Now |
+|:--|:--|
+| **The page showed the newest 50 cases and never said there were more** | "Showing the newest 50 of 60 cases", with *Show more* |
+| **Some live changes were lost.** A change saved while the list was being read was marked as already shown, so the browser ignored it | The list's position is taken before reading |
+| With a filter on, a case that no longer matched stayed on screen. Coming back from another view, the boxes were empty but the filter was still on | The list follows the filter; the boxes show it |
+| **The export ignored most filters**, cut descriptions at 100 characters and stopped at 10,000 cases | Same filters as the screen, whole text, every match |
+| **Changing only the unit price set the shipped units to 0** and removed the high-value flag | Only the figures sent are changed |
+| A discount typed as `50` raised the total | It lowers it |
+| Escalated cases were not counted as open. A note on an old resolved case counted it as "resolved today" | Counted by what happened to the case |
+| Imported cases had no history. A bad file gave a server error; bad rows were only counted | Same history and same checks as a typed case; every refused row is named |
+| Nobody could hand a case to a colleague, or see who had deleted one | Both possible |
+| `setup.sh` and this README installed `docket[firestore]` from PyPI, where that name is not this project. The script took Python 3.9 for newer than 3.11, and left a cloud key where git could pick it up | Installs this folder; compares versions properly; the key is ignored by git |
 
 ---
 
@@ -249,11 +279,11 @@ Firestore runs the same contract against a real project when `CF_TEST_FIRESTORE_
 
 **DynamoDB/Firestore instead of PostgreSQL**
 
-Cases are document-shaped (nested GMS components, arrays of notes, arrays of status history). The access patterns are: get by ID, query by status, query by assignee, filter by category. All of these map cleanly to DynamoDB GSIs or Firestore composite indexes. No joins, no transactions across tables, no complex aggregations that need SQL. The tradeoff: full-text search on description isn't native to either — I handle it client-side after filtering by structured fields. At <10K active cases, this is fast enough.
+Cases are document-shaped (nested GMS components, arrays of notes, arrays of status history). The access patterns are: get by ID, query by status, query by assignee, filter by category. These could be served by DynamoDB indexes or Firestore composite indexes later; today both backends read every matching case and sort in Python, which is fine for thousands of cases. No joins, no transactions across tables, no complex aggregations that need SQL. The tradeoff: full-text search on description isn't native to either — I handle it client-side after filtering by structured fields. At <10K active cases, this is fast enough.
 
 **Soft delete instead of hard delete**
 
-Compliance operations have audit requirements. If someone deletes a case, the question "what was that case about and who deleted it?" needs an answer months later. Soft delete preserves the data with a `deleted_by` and `deleted_at` stamp. The case disappears from all queries (filtered by `is_deleted=false`) but the record exists for audit.
+Compliance operations have audit requirements. If someone deletes a case, the question "what was that case about and who deleted it?" needs an answer months later. Soft delete preserves the data with a `deleted_by` and `deleted_at` stamp, which an admin can list. The case disappears from all queries (filtered by `is_deleted=false`) but the record exists for audit.
 
 **GMS computation in the model, not in the frontend**
 

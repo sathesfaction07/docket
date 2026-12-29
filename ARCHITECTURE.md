@@ -2,7 +2,7 @@
 
 ## Overview
 
-Docket is a case lifecycle management system for compliance operations. It tracks products through investigation states (NEW → IN_PROGRESS → UNDER_REVIEW → RESOLVED/ESCALATED/CLOSED), computes Trailing 4-Week GMS to automatically flag high-value listings ($1,000+ threshold), enforces role-based access control (admin vs user ownership), and provides pluggable storage backends (DynamoDB or Firestore) switchable at runtime via environment variable.
+Docket is a case lifecycle management system for compliance operations. It tracks products through investigation states (NEW → IN_PROGRESS → UNDER_REVIEW → RESOLVED/ESCALATED/CLOSED), adds up the entered four-week sales figures (T4W GMS) to flag high-value listings ($1,000+ threshold), enforces role-based access control (admin vs user ownership), and provides pluggable storage backends (DynamoDB, Firestore or in-memory) chosen by an environment variable at start.
 
 **Design principle:** Ownership-first access control. Users own cases by default (assignee = the user identified by the request's bearer token), admins bypass ownership checks, and the storage layer is an abstraction — switching clouds costs one environment variable.
 
@@ -19,7 +19,7 @@ Docket is a case lifecycle management system for compliance operations. It track
 │  │ - Open count       │   │ - Filters      │   │ - Form validation    │ │
 │  │ - Resolved today   │   │ - High Value   │   │ - Live GMS compute   │ │
 │  │ - Created today    │   │   badge        │   │ - Category search    │ │
-│  │ - By status/cat    │   │ - Pagination   │   │ - Status transitions │ │
+│  │ - High value open  │   │ - Show more    │   │ - Status transitions │ │
 │  └─────────┬─────────┘   └───────┬────────┘   └──────────┬───────────┘ │
 │            │                      │                        │             │
 │            └──────────────────────┼────────────────────────┘             │
@@ -78,8 +78,8 @@ Docket is a case lifecycle management system for compliance operations. It track
 │   - table.put_item()         │   │   - collection.document()    │
 │   - table.scan()             │   │   - query.where()            │
 │   - table.update_item()      │   │   - batch.set()              │
-│   - FilterExpression (Attr)  │   │   - order_by()               │
-│   - JSON↔Decimal serializer  │   │   - start_after() pagination │
+│   - FilterExpression (Attr)  │   │   - sort and page in Python  │
+│   - JSON↔Decimal serializer  │   │   - commits of up to 400     │
 └─────────────┬───────────────┘   └─────────────┬───────────────┘
               │                                 │
               ▼                                 ▼
@@ -100,36 +100,40 @@ Docket is a case lifecycle management system for compliance operations. It track
 
 **index.html** — Single-page app shell with Tailwind via CDN (v3), React 18 UMD, Babel standalone for JSX transpilation. Dark mode forced via `<html class="dark">`. Form controls are styled in a literal `<style>` block rather than with utility classes, because the CDN build generates utilities at runtime and can miss React-mounted markup — see Form Control Visibility below and ADR-002.
 
-**App.jsx** — Single-file React app with 4 views: list, detail, create, import. State managed in top-level `<App>` via hooks. API calls use native `fetch()` with localhost:8000 hardcoded.
+**App.jsx** — Single-file React app with 4 views: list, detail, create, import. State managed in top-level `<App>` via hooks. API calls use native `fetch()` sent to port 8000 of the machine that served the page, or to the address in `<meta name="docket-api">`.
 
 | View | Key Features |
 |:--|:--|
 | Dashboard | 4 stat cards: total open, resolved today, created today, high value open. Loads from `/api/stats` |
-| Case List | Filters (product ID, assignee, category, status, high-value-only). Click row → detail. Gold left border for high-value cases |
-| Case Detail | Status badge, product ID, GMS total, description, status timeline (all transitions), notes (append-only), delete button (if owner or admin) |
+| Case List | Filters (product ID, assignee, description, marketplace, category, status, high-value-only). Newest 50, total shown, *Show more*. Click row → detail. Gold left border for high-value cases |
+| Case Detail | Status badge, product ID, GMS total, description, status timeline (all transitions), notes (append-only), description edit and handover to a colleague (if owner or admin) |
 | Create Form | 74-category searchable dropdown (filters as you type), GMS live calculator (updates on every keystroke), HIGH VALUE badge appears at $1,000+ |
-| Import CSV | File upload → `/api/import`, shows success count + error list |
+| Import CSV | File upload → `/api/import`, shows how many were saved and each refused row by line |
 | Export | Fetches `/api/export?format=csv&filters`, triggers download |
 
 ### 2. API Layer (`src/case_forge/api.py`)
 
-FastAPI app with CORS middleware (allow-all origins for local dev). All endpoints use Pydantic models for request/response validation. Observability via Python's `logging` module (structured JSON format, configured in `logging.basicConfig()`).
+FastAPI app with CORS middleware (only the origins in `CF_CORS_ORIGINS`). All endpoints use Pydantic models for request/response validation. Observability via Python's `logging` module (structured JSON format, configured in `logging.basicConfig()`).
 
-| Method | Path | Auth Required | Purpose |
+Every `/api` call needs a token (or single-user local mode); the third column says what else it needs.
+
+| Method | Path | Who may | Purpose |
 |:--|:--|:--|:--|
-| GET | `/health` | No | Returns uptime, backend type, current user |
-| GET | `/api/me` | Token | Returns current user login + role (admin/user) |
-| POST | `/api/cases` | No | Creates case, sets assignee=current_user, adds initial status_history entry |
-| GET | `/api/cases` | No | List + filter by product_id, assignee, category, marketplace, status (comma-separated), is_high_value, description_contains, created_after, created_before. Pagination via cursor |
-| GET | `/api/cases/{id}` | No | Fetch single case by case_id. 404 if not found or soft-deleted |
-| PATCH | `/api/cases/{id}` | Yes (owner/admin) | Update any field except product_id. Each change appends to edit_history with old/new values |
-| POST | `/api/cases/{id}/status` | Yes (owner/admin) | Transition to new_status. Validates against VALID_TRANSITIONS. Adds entry to status_history |
-| POST | `/api/cases/{id}/notes` | No | Appends note with author=current_user, timestamp. Notes are immutable (no edit/delete) |
-| DELETE | `/api/cases/{id}` | Yes (owner/admin) | Soft delete: sets is_deleted=True, deleted_by, deleted_at. Case disappears from queries |
-| POST | `/api/import` | No | Accepts CSV file (multipart). Parses rows → CaseCreate → batch_import(). Returns created count + errors |
-| GET | `/api/export` | No | Accepts same filters as `/api/cases`. Returns CSV (default) or JSON. StreamingResponse with utf-8-sig BOM |
-| GET | `/api/stats` | No | Aggregates: total_open, resolved_today, created_today, high_value_open, by_status dict, by_category dict |
-| GET | `/api/categories` | No | Reads `data/categories.json` (74 product categories), returns as JSON array |
+| GET | `/health` | Anyone, no token | Returns uptime, backend type, number of live users |
+| GET | `/api/me` | Any user | Returns current user login + role (admin/user) |
+| POST | `/api/cases` | Any user | Creates case, sets assignee=current_user, adds initial status_history entry |
+| GET | `/api/cases` | Any user | List + filter by product_id, assignee, category, marketplace, status (comma-separated), is_high_value, description_contains, created_after, created_before. Pagination via cursor |
+| GET | `/api/cases/{id}` | Any user | Fetch single case by case_id. 404 if not found or soft-deleted |
+| PATCH | `/api/cases/{id}` | Owner or admin | Update any field except product_id. Each change appends to edit_history with old/new values |
+| POST | `/api/cases/{id}/status` | Owner or admin | Transition to new_status. Validates against VALID_TRANSITIONS. Adds entry to status_history |
+| POST | `/api/cases/{id}/notes` | Any user | Appends note with author=current_user, timestamp. Notes are immutable (no edit/delete) |
+| DELETE | `/api/cases/{id}` | Owner or admin | Soft delete: sets is_deleted=True, deleted_by, deleted_at. Case disappears from queries |
+| POST | `/api/import` | Any user | Accepts CSV file (multipart). Each row passes the same checks as `POST /api/cases`. Returns the saved count and every refused row with its line |
+| GET | `/api/export` | Any user | Accepts same filters as `/api/cases`. Returns CSV (default) or JSON. StreamingResponse with utf-8-sig BOM |
+| GET | `/api/deleted` | Admin | Deleted cases, with `deleted_by` and `deleted_at`. Same filters |
+| GET | `/api/users` | Any user | Who can sign in, for the handover list |
+| GET | `/api/stats` | Any user | Aggregates: total_open, resolved_today, created_today, high_value_open, by_status dict, by_category dict |
+| GET | `/api/categories` | Any user | The 74 categories of `categories.json`, which ships inside the package |
 
 ### 3. Auth (`src/case_forge/auth.py`)
 
@@ -146,7 +150,7 @@ Admin list comes from `settings.admin_users` (comma-separated string, default `"
 ### 4. Models (`src/case_forge/models.py`)
 
 **GMS** — Pydantic model with 7 float fields (shipped_units, unit_price, shipping_charge, gift_wrap_charge, price_discount, shipping_discount, gift_wrap_discount). Two computed properties:
-- `t4w_gms: float` — sum formula: `(units × price) + shipping + gift_wrap + price_disc + ship_disc + gift_disc`, rounded to 2 decimals
+- `t4w_gms: float` — sum formula: `(units × price) + shipping + gift_wrap - |price_disc| - |ship_disc| - |gift_disc|`, rounded to 2 decimals
 - `is_high_value: bool` — True if t4w_gms ≥ 1000.0
 
 **Status** — Enum with 7 states: NEW, IN_PROGRESS, UNDER_REVIEW, RESOLVED, ESCALATED, CLOSED, REOPENED.
@@ -164,7 +168,7 @@ Admin list comes from `settings.admin_users` (comma-separated string, default `"
 
 ### 5. Storage Backends (`src/case_forge/database/`)
 
-**base.py** — Abstract base class `DatabaseBackend` with 7 methods. Three helper classes: `BatchResult` (created count + errors list), `CasePage` (items + cursor + total), `DashboardStats` (7 aggregate fields).
+**base.py** — Abstract base class `DatabaseBackend` with 7 methods. Three helper classes: `BatchResult` (created count + errors list), `CasePage` (items + cursor + total), `DashboardStats` (the aggregate fields). `matches()`, `make_page()` and `make_stats()` hold the filters, the paging and the dashboard numbers once, for all backends.
 
 **dynamodb.py** — boto3 implementation:
 - Uses `boto3.resource("dynamodb")` + `Table` API (not low-level client)
@@ -173,7 +177,7 @@ Admin list comes from `settings.admin_users` (comma-separated string, default `"
 - `list_cases()` → `table.scan()` with `FilterExpression` (Attr chaining with `&`). Description filtering done client-side (scan returns items, then Python filters by substring)
 - `update_case()` / `soft_delete()` → one `update_item()` that SETs the fields plus `version + 1`, with a `ConditionExpression` on the expected version (see Concurrency and Live Sync); `ReturnValues=ALL_NEW` returns the written case without a second read
 - High-value filtering and counting read `gms.is_high_value`, the nested attribute create actually writes. They used to read a top-level `is_high_value` that only updates wrote, so freshly created high-value cases were missing from both
-- `batch_import()` → `table.batch_writer()` context manager (auto-batches in chunks of 25)
+- `batch_import()` → `table.batch_writer()` context manager in chunks of 25; a case is counted only after its chunk was sent
 - `get_stats()` → `table.scan()`, filters by is_deleted=False, aggregates in Python (no DynamoDB aggregation queries)
 - Decimal serialization: Python floats → Decimal for DynamoDB (floats not supported), converts via `json.dumps()` + `json.loads(..., parse_float=Decimal)`
 
@@ -181,9 +185,9 @@ Admin list comes from `settings.admin_users` (comma-separated string, default `"
 - Uses `firestore.Client()` + `collection()` API
 - `create_case()` → `collection.document(case_id).create()`, which fails if the id exists (`set()` would overwrite)
 - `get_case()` → `document(case_id).get()`, checks `doc.exists`
-- `list_cases()` → `collection.where(...).order_by(...).limit(...)` chaining. Firestore supports `where("status", "in", [list])` for multi-value filters. Product ID and description filters done client-side (Firestore "in" limited to 10 values, partial string match not indexed)
+- `list_cases()` → equality filters only, then `make_page()` sorts and pages in Python. Firestore supports `where("status", "in", [list])` for multi-value filters. Product ID and description filters done client-side (Firestore "in" limited to 10 values, partial string match not indexed)
 - `update_case()` / `soft_delete()` → a `@transactional` read-compare-update on `version`
-- `batch_import()` → `db.batch()` (max 500 ops per batch, auto-commits when threshold reached)
+- `batch_import()` → `db.batch()`, 400 cases per commit; a case is counted only after its commit
 - `get_stats()` → `collection.where("is_deleted", "==", False).stream()`, aggregates in Python
 - No Decimal serialization needed — Firestore stores floats natively
 
@@ -258,7 +262,8 @@ is stored.
   id, not buffered), so they never count as a missed change. The newcomer learns the list from
   its own `hello`.
 * `GET /api/cases` returns `as_of_event`, the feed position the list reflects. The client
-  ignores events at or before it.
+  ignores events at or before it. It is read before the cases: read after them, it covered a
+  change the list did not show, and the browser dropped that change.
 
 The browser reads the stream with `fetch`, not `EventSource`, because `EventSource` cannot send
 an `Authorization` header. It reconnects with exponential backoff and jitter, and sends
@@ -272,7 +277,7 @@ an `Authorization` header. It reconnects with exponential backoff and jitter, an
   warns as soon as the case moves past the draft's base version, and on `409` keeps the
   draft and shows the latest saved text beside it.
 * A change the tab did not make itself is shown as news on the open case, including your own
-  edit from another device. Tabs keep the token in `sessionStorage`, so two tabs can be two
+  edit from another device. Tabs keep the token in `sessionStorage` only, so two tabs can be two
   people.
 
 ### Scaling past one process
@@ -294,7 +299,7 @@ shared feed:
 
 ```
 1. User fills Create form in browser (product ID, category, marketplace, description, GMS components)
-2. Browser computes GMS live: ((units × price) + charges + discounts), shows "HIGH VALUE" badge if ≥$1000
+2. Browser computes GMS live: ((units × price) + charges - discounts), shows "HIGH VALUE" badge if ≥$1000
 3. User clicks "Create Case"
 4. Frontend POST /api/cases with JSON body: {product_id, category, marketplace, description, source="manual", gms={...}}
 5. FastAPI endpoint validates via CaseCreate Pydantic model (required fields, types)
@@ -335,26 +340,26 @@ The `DatabaseBackend` ABC defines 7 methods. Why abstract it?
 
 What each backend costs you:
 - **DynamoDB**: Scan-based queries are slow at >10K cases (need GSIs to fix, not implemented). Decimal serialization is awkward (boto3 rejects Python floats). Live sync works on every backend through the API's change feed; spanning several API instances would need DynamoDB Streams (see Concurrency and Live Sync).
-- **Firestore**: Requires Firestore-specific index configuration (composite indexes must be pre-declared or auto-created on first query). google-cloud-firestore is a heavy dependency (100+ MB). Strong consistency is default but costs more than eventual.
+- **Firestore**: Needs no index configuration, because only equality filters are sent. google-cloud-firestore is a heavy dependency (100+ MB). Strong consistency is default but costs more than eventual.
 
 ### Pydantic Validation Boundary
 
 Pydantic models (`CaseCreate`, `CaseUpdate`, `StatusTransition`) enforce the contract between client and server:
-- **Client error (HTTP 422)**: Missing required field, wrong type (string for int), invalid enum value (status="INVALID"), negative GMS component. FastAPI auto-returns 422 with detailed error dict — no code in `api.py` handles this.
+- **Client error (HTTP 422)**: Missing required field, wrong type (string for int), invalid enum value, empty text, a category not in the list, a negative or infinite GMS component, an unknown field in an edit. A small handler in `api.py` returns what is wrong without repeating the value.
 - **Server error (HTTP 500)**: Backend throws exception (DynamoDB throttling, Firestore permission denied, boto3 credentials missing). FastAPI catches unhandled exceptions → 500.
-- **Business rule error (HTTP 400)**: Invalid state transition (NEW → RESOLVED), ownership violation (user tries to edit admin's case). These are `raise HTTPException(400, msg)` in `api.py`.
+- **Business rule error (HTTP 400)**: Invalid state transition (NEW → RESOLVED), handover to somebody who cannot sign in. An ownership violation is 403.
 
-Pydantic computed fields (`GMS.t4w_gms`, `GMS.is_high_value`) run **on read and write**. When you deserialize a Case from DynamoDB JSON, Pydantic recomputes `is_high_value` from the stored GMS components. This means you can never have a stale high-value flag — it's always derived from the 7 GMS floats. The database stores the components, not the computed total.
+Pydantic computed fields (`GMS.t4w_gms`, `GMS.is_high_value`) run **on read and write**. When you deserialize a Case from DynamoDB JSON, Pydantic recomputes `is_high_value` from the stored GMS components. This means you can never have a stale high-value flag — it's always derived from the 7 GMS floats. The database also stores the computed total, but it is not used when reading.
 
 ### Auth Token Design (What's NOT Implemented)
 
-Current auth: static per-user bearer tokens from `CF_API_TOKENS`; `settings.admin_users` is a comma-separated string from env var. No login form, no sessions, no expiry, no JWT.
+Current auth: static per-user bearer tokens from `CF_API_TOKENS`; `settings.admin_users` is a comma-separated string from env var. The page has a form to enter the token; there are no passwords, no sessions, no expiry, no JWT.
 
 Production deployment would need:
 1. **OAuth2 + JWT**: FastAPI has `OAuth2PasswordBearer` and `JWTBearer` dependencies. You'd add a `/api/login` endpoint (returns JWT signed with HS256), verify JWT in a `get_current_user()` dependency (injected into every endpoint), store user roles in JWT claims.
 2. **Password storage**: bcrypt hash + salt. Never store plaintext. Use passlib or argon2-cffi.
 3. **Refresh tokens**: JWT expiry (15 min access token, 7-day refresh token). Refresh endpoint rotates tokens (old refresh invalidated, new pair issued). Requires token revocation list (Redis or database).
-4. **CORS tightening**: Replace `allow_origins=["*"]` with explicit domain whitelist.
+4. **CORS**: set `CF_CORS_ORIGINS` to the page's real address.
 5. **HTTPS enforcement**: Redirect HTTP → HTTPS. Set `Secure` and `HttpOnly` flags on session cookies.
 
 Why not implement these now? This is a portfolio project demonstrating case management, state machines, and multi-cloud storage — not an auth framework showcase. Adding a full auth stack would triple the codebase size and obscure the core logic.
@@ -396,7 +401,7 @@ All settings via environment variables with `CF_` prefix (Pydantic `SettingsConf
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CF_")
 
-    database_backend: str = "dynamodb"  # "dynamodb" | "firestore"
+    database_backend: str = "dynamodb"  # "dynamodb" | "firestore" | "memory"
     aws_region: str = "us-east-1"
     dynamodb_table: str = "Docket"
     gcp_project: str = ""
@@ -451,13 +456,13 @@ python -m http.server 3000
 ## Testing
 
 ```bash
-pytest tests/ -v                          # All tests (14 tests total)
-pytest tests/unit/ -v                     # Fast, no I/O (2 files: test_auth.py, test_models.py)
+pytest tests/ -v                          # All tests; Firestore ones are skipped without a project
 pytest tests/ --cov=src --cov-report=html # Coverage report
 ```
 
 Tests cover:
 - **test_models.py**: GMS computation (boundary at $1000, all 7 components, zero values), status transition validation (NEW→IN_PROGRESS allowed, NEW→RESOLVED denied, CLOSED→* denied)
+- **test_found_by_reading.py**: the faults listed in the README under "Found later"
 - **test_auth.py**: Admin detection, can_modify/can_delete ownership checks (admin bypasses, non-admin restricted to own cases)
 
 Storage contract tests run against the in-memory backend, DynamoDB (via moto), and real Firestore when `CF_TEST_FIRESTORE_PROJECT` is set. API tests run through FastAPI's `TestClient`.
@@ -470,9 +475,9 @@ Storage contract tests run against the in-memory backend, DynamoDB (via moto), a
 2. **Firestore tests need credentials**: the contract runs against a real Firestore project when `CF_TEST_FIRESTORE_PROJECT` is set, and passed there; CI has no Google credentials, so it skips them.
 3. **No GSIs on DynamoDB**: Current implementation scans entire table on every list_cases(). GSIs for assignee, status, category would reduce query time from O(n) to O(log n).
 4. **Live sync is single-process**: the change feed lives in the API process, so with several instances each client sees only its own instance's writes. Version checks are unaffected because the database enforces them. See Concurrency and Live Sync for the shared-feed options.
-5. **No pagination UI**: Backend returns cursor, frontend ignores it. List view shows first 50 cases only.
+5. **The page is not covered by automatic tests.** It was checked by hand in a browser.
 6. **No password reset, no OAuth**: Auth is static per-user bearer tokens from configuration. Production needs login form, JWT, refresh tokens, password reset flow (see Auth Token Design section).
 7. **No audit log export**: edit_history and status_history are stored per-case, but there's no `/api/audit` endpoint to query "all changes by user X in last 30 days" across all cases.
 8. **No rate limiting**: API has no throttling. A user can POST /api/cases 1000 times in 1 second. Production needs per-user rate limits (10 req/sec) via middleware.
-9. **No HTTPS in frontend API calls**: `const API = "http://localhost:8000"` is hardcoded. Production needs `https://` + env var injection (Vite/Webpack env or build-time substitution).
-10. **No CloudFormation/Terraform**: Deploying to AWS requires manual DynamoDB table creation (`aws dynamodb create-table ...`). Missing: IaC templates for table + Lambda + API Gateway.
+9. **Importing a file twice creates its cases twice.** Nothing compares an import with the cases already there.
+10. **No CloudFormation/Terraform**: Deploying to AWS relies on `setup.sh` to create the table. Missing: IaC templates for table + Lambda + API Gateway.

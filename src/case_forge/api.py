@@ -1,21 +1,34 @@
 import csv
 import io
-import json
 import logging
 import random
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Annotated
+from datetime import time as clock
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
-from .auth import can_delete, can_modify, is_admin, resolve_user
+from .auth import can_delete, can_modify, is_admin, known_users, resolve_user
 from .config import settings
 from .database import VersionConflictError, get_database
+from .database.base import parse_cursor
 from .events import ChangeFeed, event_stream
 from .models import (
     GMS,
@@ -28,6 +41,7 @@ from .models import (
     NoteAdd,
     Status,
     StatusTransition,
+    categories,
 )
 
 logging.basicConfig(
@@ -45,6 +59,17 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "If-Match", "Last-Event-ID"],
     expose_headers=["ETag"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+def invalid_request(_: Request, e: RequestValidationError) -> JSONResponse:
+    """What is wrong and where, without repeating the value: an infinite price cannot be written
+    as JSON, so repeating it turned the caller's mistake into a 500."""
+    detail = [
+        {"type": d["type"], "loc": d["loc"], "msg": d["msg"].removeprefix("Value error, ")}
+        for d in e.errors()
+    ]
+    return JSONResponse({"detail": detail}, 422)
 
 
 def require_user(authorization: Annotated[str | None, Header()] = None) -> str:
@@ -208,15 +233,10 @@ def presence(user: User):
     return {"online": feed.online_users()}
 
 
-@app.post("/api/cases", status_code=201)
-def create_case(req: CaseCreate, user: User, response: Response):
-    case = Case(
-        product_id=req.product_id,
-        category=req.category,
-        marketplace=req.marketplace,
-        description=req.description,
-        source=req.source,
-        gms=req.gms,
+def new_case(req: CaseCreate, user: str) -> Case:
+    return Case(
+        **req.model_dump(exclude={"gms"}),
+        gms=GMS(**req.gms.model_dump()),
         assignee=user,
         created_by=user,
         status_history=[
@@ -228,15 +248,31 @@ def create_case(req: CaseCreate, user: User, response: Response):
             }
         ],
     )
+
+
+@app.post("/api/cases", status_code=201)
+def create_case(req: CaseCreate, user: User, response: Response):
+    case = new_case(req, user)
     db.create_case(case)
     publish_case("case.created", user, case)
     response.headers["ETag"] = etag(case)
     return case.model_dump()
 
 
-@app.get("/api/cases")
-def list_cases(
-    user: User,
+def moment(value: str | None, name: str, day_ends: bool = False) -> str | None:
+    """A date or a time as stored (UTC, ISO). A bare date means the whole day."""
+    if not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise HTTPException(400, f"{name} must look like 2026-01-31, got {value!r}") from None
+    if len(value.strip()) <= 10 and day_ends:
+        when = datetime.combine(when, clock.max)
+    return (when.astimezone(UTC) if when.tzinfo else when.replace(tzinfo=UTC)).isoformat()
+
+
+def case_filters(
     product_id: str | None = None,
     assignee: str | None = None,
     category: str | None = None,
@@ -246,32 +282,68 @@ def list_cases(
     description_contains: str | None = None,
     created_after: str | None = None,
     created_before: str | None = None,
-    page_size: int = 50,
-    cursor: str | None = None,
-):
-    status_list = [Status(s.strip()) for s in status.split(",")] if status else None
-    filters = CaseFilters(
+) -> CaseFilters:
+    """The filters of the list and of the export, so that a file holds what the screen showed."""
+    try:
+        statuses = [Status(s.strip().upper()) for s in (status or "").split(",") if s.strip()]
+    except ValueError as e:
+        raise HTTPException(400, f"{e}. Known: {', '.join(Status)}") from None
+    return CaseFilters(
         product_id=product_id,
         assignee=assignee,
         category=category,
-        marketplace=marketplace,
-        status=status_list,
+        marketplace=marketplace.strip().upper() if marketplace else None,
+        status=statuses or None,
         is_high_value=is_high_value,
         description_contains=description_contains,
-        created_after=created_after,
-        created_before=created_before,
-        page_size=page_size,
-        cursor=cursor,
+        created_after=moment(created_after, "created_after"),
+        created_before=moment(created_before, "created_before", day_ends=True),
     )
-    page = db.list_cases(filters)
+
+
+Filters = Annotated[CaseFilters, Depends(case_filters)]
+PageSize = Annotated[int, Query(ge=1, le=200)]
+
+
+def one_page(filters: CaseFilters, page_size: int, cursor: str | None) -> dict:
+    if cursor:
+        try:
+            parse_cursor(cursor)
+        except ValueError as e:
+            raise HTTPException(400, f"cursor is {e}") from None
+    # Read BEFORE the cases. Read after them, it also covered a change made in between that
+    # the list does not show, and the browser then ignored that change's event as old news.
+    as_of = feed.last_seq
+    page = db.list_cases(filters.model_copy(update={"page_size": page_size, "cursor": cursor}))
     return {
         "cases": [c.model_dump() for c in page.items],
         "cursor": page.cursor,
         "count": len(page.items),
-        # The feed position this list is consistent with: a live client applies only
-        # events after it, so nothing between the fetch and the subscription is lost.
-        "as_of_event": feed.last_seq,
+        "total": page.total,
+        # A live client applies only events after this position, so nothing between the fetch
+        # and the subscription is lost.
+        "as_of_event": as_of,
     }
+
+
+@app.get("/api/cases")
+def list_cases(user: User, filters: Filters, page_size: PageSize = 50, cursor: str | None = None):
+    return one_page(filters, page_size, cursor)
+
+
+@app.get("/api/deleted")
+def list_deleted(
+    user: User, filters: Filters, page_size: PageSize = 50, cursor: str | None = None
+):
+    """Deleted cases with who deleted them and when. Admins only."""
+    if not is_admin(user):
+        raise HTTPException(403, "Only an admin can see deleted cases")
+    return one_page(filters.model_copy(update={"deleted": True}), page_size, cursor)
+
+
+@app.get("/api/users")
+def users(user: User):
+    return {"users": known_users()}
 
 
 @app.get("/api/cases/{case_id}")
@@ -291,7 +363,11 @@ def update_case(
     response: Response,
     if_match: Annotated[str | None, Header()] = None,
 ):
-    requested = req.model_dump(exclude_none=True)
+    # Only what was sent: filling in defaults would turn "the price is 20" into "the price is 20
+    # and nothing was shipped", and quietly take away the high-value flag.
+    requested = req.model_dump(exclude_none=True, exclude_unset=True)
+    if "assignee" in requested and requested["assignee"] not in known_users():
+        raise HTTPException(400, f"Nobody called {requested['assignee']!r} can sign in")
 
     def build(case: Case) -> dict | None:
         if not can_modify(user, case.assignee):
@@ -301,7 +377,7 @@ def update_case(
         for field, new_value in requested.items():
             if field == "gms":
                 old_value = case.gms.model_dump()
-                new_value = GMS(**new_value).model_dump()
+                new_value = GMS(**{**old_value, **new_value}).model_dump()
             else:
                 old_value = getattr(case, field, None)
             if old_value == new_value:
@@ -416,57 +492,68 @@ def delete_case(case_id: str, user: User, if_match: Annotated[str | None, Header
     raise HTTPException(409, "Case is being changed by others too fast; try again")
 
 
+GMS_COLUMNS = tuple(f for f in GMS.model_fields)
+CASE_COLUMNS = ("product_id", "category", "marketplace", "description")
+
+
+def why(e: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(map(str, d['loc']))}: {d['msg'].removeprefix('Value error, ')}"
+        for d in e.errors()
+    )
+
+
 @app.post("/api/import")
-async def import_csv(user: User, file: UploadFile = File(...)):
-    content = (await file.read()).decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(content))
-
-    cases = []
+def import_csv(user: User, file: UploadFile = File(...)):
+    # Not async: reading and saving would block the event loop, and every live stream with it.
+    try:
+        content = file.file.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "Not a UTF-8 text file. Save it as 'CSV UTF-8'.") from None
+    reader = csv.DictReader(io.StringIO(content, newline=""))
+    missing = [c for c in CASE_COLUMNS if c not in (reader.fieldnames or [])]
+    if missing:
+        raise HTTPException(400, f"The first line has no column called {', '.join(missing)}")
+    cases: dict[str, Case] = {}
+    rows: dict[str, int] = {}
     errors = []
-    for i, row in enumerate(reader):
-        try:
-            gms = GMS(
-                shipped_units=float(row.get("shipped_units", 0) or 0),
-                unit_price=float(row.get("unit_price", 0) or 0),
-                shipping_charge=float(row.get("shipping_charge", 0) or 0),
-                gift_wrap_charge=float(row.get("gift_wrap_charge", 0) or 0),
-                price_discount=float(row.get("price_discount", 0) or 0),
-                shipping_discount=float(row.get("shipping_discount", 0) or 0),
-                gift_wrap_discount=float(row.get("gift_wrap_discount", 0) or 0),
-            )
-            case = Case(
-                product_id=row["product_id"],
-                category=row.get("category", "general"),
-                marketplace=row.get("marketplace", "US").split(","),
-                description=row.get("description", ""),
-                source=row.get("source", "import"),
-                gms=gms,
-                assignee=user,
-                created_by=user,
-            )
-            cases.append(case)
-        except Exception as e:
-            errors.append({"row": i + 2, "error": str(e)})
-
-    result = db.batch_import(cases)
+    try:
+        for row in reader:
+            if None in row or None in row.values():
+                errors.append({"row": reader.line_num, "error": "does not fit the first line"})
+                continue
+            try:
+                req = CaseCreate(
+                    product_id=row["product_id"],
+                    category=row["category"],
+                    marketplace=row["marketplace"].split(","),
+                    description=row["description"],
+                    source=(row.get("source") or "").strip() or "import",
+                    gms={c: row[c].strip() for c in GMS_COLUMNS if (row.get(c) or "").strip()},
+                )
+            except ValidationError as e:
+                errors.append({"row": reader.line_num, "error": why(e)})
+                continue
+            case = new_case(req, user)
+            cases[case.case_id], rows[case.case_id] = case, reader.line_num
+    except csv.Error as e:
+        raise HTTPException(400, f"Cannot be read as CSV near line {reader.line_num}: {e}") from e
+    result = db.batch_import(list(cases.values()))
     if result.created:
         # One event for the batch: clients reload rather than receive N case payloads.
         feed.publish("cases.imported", user, count=result.created)
-    return {"imported": result.created, "errors": errors + result.errors}
+    errors += [{"row": rows[e["case_id"]], "error": e["error"]} for e in result.errors]
+    return {"imported": result.created, "errors": sorted(errors, key=lambda e: e["row"])}
+
+
+def plain_cell(text: str) -> str:
+    """A spreadsheet runs a cell that starts like a formula; a quote in front keeps it text."""
+    return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
 
 
 @app.get("/api/export")
-def export_cases(
-    user: User,
-    format: str = "csv",
-    assignee: str | None = None,
-    category: str | None = None,
-    status: str | None = None,
-):
-    status_list = [Status(s.strip()) for s in status.split(",")] if status else None
-    filters = CaseFilters(assignee=assignee, category=category, status=status_list, page_size=10000)
-    page = db.list_cases(filters)
-
+def export_cases(user: User, filters: Filters, format: Literal["csv", "json"] = "csv"):
+    page = db.list_cases(filters.model_copy(update={"page_size": sys.maxsize}))
     if format == "json":
         return [c.model_dump() for c in page.items]
 
@@ -480,12 +567,12 @@ def export_cases(
     for c in page.items:
         writer.writerow({
             "case_id": c.case_id,
-            "product_id": c.product_id,
+            "product_id": plain_cell(c.product_id),
             "category": c.category,
-            "marketplace": ",".join(c.marketplace),
+            "marketplace": plain_cell(",".join(c.marketplace)),
             "status": c.status.value,
-            "assignee": c.assignee,
-            "description": c.description[:100],
+            "assignee": plain_cell(c.assignee),
+            "description": plain_cell(c.description),
             "t4w_gms": c.gms.t4w_gms,
             "is_high_value": c.gms.is_high_value,
             "created_at": c.created_at,
@@ -513,7 +600,4 @@ def dashboard_stats(user: User):
 
 @app.get("/api/categories")
 def list_categories(user: User):
-    path = Path(__file__).parent.parent.parent / "data" / "categories.json"
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return []
+    return categories()

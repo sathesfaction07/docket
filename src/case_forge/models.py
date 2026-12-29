@@ -1,8 +1,19 @@
+import json
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import cache
+from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+)
 
 
 class Status(StrEnum):
@@ -42,9 +53,10 @@ class GMS(BaseModel):
             (self.shipped_units * self.unit_price)
             + self.shipping_charge
             + self.gift_wrap_charge
-            + self.price_discount
-            + self.shipping_discount
-            + self.gift_wrap_discount,
+            # A discount always lowers the total, whether it was entered as 50 or as -50.
+            - abs(self.price_discount)
+            - abs(self.shipping_discount)
+            - abs(self.gift_wrap_discount),
             2,
         )
 
@@ -54,21 +66,64 @@ class GMS(BaseModel):
         return self.t4w_gms >= 1000.0
 
 
+class GMSInput(GMS):
+    """GMS as a person or a file sends it. Kept apart from ``GMS`` so that a case stored before
+    these rules existed still loads."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    shipped_units: float = Field(default=0, ge=0)
+    unit_price: float = Field(default=0, ge=0)
+    shipping_charge: float = Field(default=0, ge=0)
+    gift_wrap_charge: float = Field(default=0, ge=0)
+
+
+@cache
+def categories() -> tuple[str, ...]:
+    path = Path(__file__).with_name("categories.json")
+    return tuple(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _known_category(value: str) -> str:
+    """The list's own spelling, so that filtering by category finds every case in it."""
+    for name in categories():
+        if name.lower() == value.lower():
+            return name
+    raise ValueError(f"{value!r} is not one of the {len(categories())} categories")
+
+
+def _marketplaces(values: list[str]) -> list[str]:
+    cleaned = list(dict.fromkeys(v.strip().upper() for v in values if v.strip()))
+    if not cleaned:
+        raise ValueError("name at least one marketplace, such as US")
+    return cleaned
+
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Category = Annotated[Text, AfterValidator(_known_category)]
+Marketplaces = Annotated[list[str], AfterValidator(_marketplaces)]
+
+
 class CaseCreate(BaseModel):
-    product_id: str
-    category: str
-    marketplace: list[str]
-    description: str
-    source: str = "manual"
-    gms: GMS = Field(default_factory=GMS)
+    product_id: Text
+    category: Category
+    marketplace: Marketplaces
+    description: Text
+    source: Text = "manual"
+    gms: GMSInput = Field(default_factory=GMSInput)
 
 
 class CaseUpdate(BaseModel):
-    category: str | None = None
-    marketplace: list[str] | None = None
-    description: str | None = None
-    source: str | None = None
-    gms: GMS | None = None
+    # An unknown field is an error, not something to ignore: a request to change the product
+    # ID used to answer 200 and change nothing.
+    model_config = ConfigDict(extra="forbid")
+
+    category: Category | None = None
+    marketplace: Marketplaces | None = None
+    description: Text | None = None
+    source: Text | None = None
+    gms: GMSInput | None = None
+    assignee: Text | None = None
 
 
 class StatusTransition(BaseModel):
@@ -91,6 +146,7 @@ class CaseFilters(BaseModel):
     description_contains: str | None = None
     created_after: str | None = None
     created_before: str | None = None
+    deleted: bool = False  # list the deleted cases instead of the live ones
     page_size: int = 50
     cursor: str | None = None
 

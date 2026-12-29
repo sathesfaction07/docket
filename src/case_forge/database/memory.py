@@ -11,11 +11,18 @@ import threading
 from datetime import UTC, datetime
 
 from ..models import Case, CaseFilters
-from .base import BatchResult, CasePage, DashboardStats, DatabaseBackend, VersionConflictError
+from .base import (
+    BatchResult,
+    CasePage,
+    DashboardStats,
+    DatabaseBackend,
+    VersionConflictError,
+    make_page,
+    make_stats,
+)
 
 logger = logging.getLogger("case_forge")
 
-OPEN_STATUSES = {"NEW", "IN_PROGRESS", "UNDER_REVIEW", "REOPENED"}
 
 
 class MemoryBackend(DatabaseBackend):
@@ -39,36 +46,8 @@ class MemoryBackend(DatabaseBackend):
 
     def list_cases(self, filters: CaseFilters) -> CasePage:
         with self._lock:
-            items = [c.model_copy(deep=True) for c in self._cases.values() if not c.is_deleted]
-
-        def keep(c: Case) -> bool:
-            if filters.status and c.status not in filters.status:
-                return False
-            if filters.assignee and c.assignee != filters.assignee:
-                return False
-            if filters.category and c.category != filters.category:
-                return False
-            if filters.marketplace and filters.marketplace not in c.marketplace:
-                return False
-            if filters.is_high_value is not None and c.gms.is_high_value != filters.is_high_value:
-                return False
-            if filters.product_id and filters.product_id.lower() not in c.product_id.lower():
-                return False
-            if (
-                filters.description_contains
-                and filters.description_contains.lower() not in c.description.lower()
-            ):
-                return False
-            if filters.created_after and c.created_at < filters.created_after:
-                return False
-            return not (filters.created_before and c.created_at > filters.created_before)
-
-        matched = sorted((c for c in items if keep(c)), key=lambda c: c.created_at, reverse=True)
-        start = int(filters.cursor) if filters.cursor else 0
-        page = matched[start : start + filters.page_size]
-        end = start + len(page)
-        cursor = str(end) if end < len(matched) else None
-        return CasePage(items=page, cursor=cursor, total=len(matched))
+            items = [c.model_copy(deep=True) for c in self._cases.values()]
+        return make_page(items, filters)
 
     def _conditional_update(self, case_id: str, fields: dict, expected_version: int) -> Case | None:
         with self._lock:
@@ -111,22 +90,4 @@ class MemoryBackend(DatabaseBackend):
 
     def get_stats(self) -> DashboardStats:
         with self._lock:
-            items = [c for c in self._cases.values() if not c.is_deleted]
-        today = datetime.now(UTC).strftime("%Y-%m-%d")
-        by_status: dict[str, int] = {}
-        by_category: dict[str, int] = {}
-        for c in items:
-            by_status[c.status.value] = by_status.get(c.status.value, 0) + 1
-            by_category[c.category] = by_category.get(c.category, 0) + 1
-        return DashboardStats(
-            total_open=sum(1 for c in items if c.status.value in OPEN_STATUSES),
-            high_value_open=sum(
-                1 for c in items if c.status.value in OPEN_STATUSES and c.gms.is_high_value
-            ),
-            resolved_today=sum(
-                1 for c in items if c.status.value == "RESOLVED" and c.updated_at.startswith(today)
-            ),
-            created_today=sum(1 for c in items if c.created_at.startswith(today)),
-            by_status=by_status,
-            by_category=by_category,
-        )
+            return make_stats(self._cases.values())

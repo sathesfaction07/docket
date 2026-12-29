@@ -10,3 +10,5 @@ coverage.xml
 .ruff_cache/
 .pytest_cache/
 .DS_Store
+# Written by setup.sh: a real key
+gcp-credentials.json

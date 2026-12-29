@@ -9,7 +9,17 @@ from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 
 from ..models import Case, CaseFilters
-from .base import BatchResult, CasePage, DashboardStats, DatabaseBackend, VersionConflictError
+from .base import (
+    BatchResult,
+    CasePage,
+    DashboardStats,
+    DatabaseBackend,
+    VersionConflictError,
+    make_page,
+    make_stats,
+)
+
+BATCH = 25  # the most DynamoDB writes in one request
 
 logger = logging.getLogger("case_forge")
 
@@ -33,7 +43,7 @@ class DynamoDBBackend(DatabaseBackend):
         return self._from_dynamo(item)
 
     def list_cases(self, filters: CaseFilters) -> CasePage:
-        scan_kwargs = {"FilterExpression": Attr("is_deleted").eq(False)}
+        scan_kwargs = {"FilterExpression": Attr("is_deleted").eq(filters.deleted)}
 
         if filters.status:
             status_values = [s.value for s in filters.status]
@@ -44,33 +54,12 @@ class DynamoDBBackend(DatabaseBackend):
             scan_kwargs["FilterExpression"] &= Attr("category").eq(filters.category)
         if filters.marketplace:
             scan_kwargs["FilterExpression"] &= Attr("marketplace").contains(filters.marketplace)
-        if filters.is_high_value is not None:
-            # is_high_value is a computed field of GMS, so it is stored nested under gms.
-            scan_kwargs["FilterExpression"] &= Attr("gms.is_high_value").eq(filters.is_high_value)
-        if filters.product_id:
-            scan_kwargs["FilterExpression"] &= Attr("product_id").contains(filters.product_id)
-        # ISO-8601 timestamps compare correctly as strings.
-        if filters.created_after:
-            scan_kwargs["FilterExpression"] &= Attr("created_at").gte(filters.created_after)
-        if filters.created_before:
-            scan_kwargs["FilterExpression"] &= Attr("created_at").lte(filters.created_before)
-
+        # The rest is checked in Python by make_page: DynamoDB cannot ignore upper and lower case
+        # in the text filters, and the stored high-value flag may be older than the rule.
         # A scan has no useful order and DynamoDB applies Limit before the filter, so read every
-        # match (all pages), then sort newest-first and page here -- the same strategy as the
-        # Firestore backend, so both return identical pages. At this tool's scale (thousands of
-        # cases) one full scan per request is cheap; beyond that, add a GSI keyed for listing.
-        term = filters.description_contains.lower() if filters.description_contains else ""
-        matched = []
-        for raw in self._scan_all(**scan_kwargs):
-            case = self._from_dynamo(raw)
-            if not term or term in case.description.lower():
-                matched.append(case)
-        matched.sort(key=lambda c: c.created_at, reverse=True)
-        start = int(filters.cursor) if filters.cursor else 0
-        page = matched[start : start + filters.page_size]
-        end = start + len(page)
-        cursor = str(end) if end < len(matched) else None
-        return CasePage(items=page, cursor=cursor, total=len(matched))
+        # match (all pages), then sort newest-first and page. At this tool's scale (thousands of
+        # cases) one full scan per request is cheap; beyond that, add an index for listing.
+        return make_page(map(self._from_dynamo, self._scan_all(**scan_kwargs)), filters)
 
     def _conditional_set(self, case_id: str, fields: dict, expected_version: int) -> dict:
         """SET ``fields`` plus version+1, only if the item exists, is live, and is at
@@ -127,53 +116,27 @@ class DynamoDBBackend(DatabaseBackend):
         return True
 
     def batch_import(self, cases: list[Case]) -> BatchResult:
-        errors = []
+        errors: list[dict] = []
         created = 0
-        with self.table.batch_writer() as batch:
-            for case in cases:
-                try:
-                    batch.put_item(Item=self._to_dynamo(case))
-                    created += 1
-                except Exception as e:
-                    errors.append({"case_id": case.case_id, "error": str(e)})
+        for start in range(0, len(cases), BATCH):
+            chunk = cases[start : start + BATCH]
+            try:
+                with self.table.batch_writer() as batch:
+                    for case in chunk:
+                        batch.put_item(Item=self._to_dynamo(case))
+            except Exception as e:
+                logger.exception("Batch import: one batch failed")
+                errors += [{"case_id": c.case_id, "error": f"not saved: {e}"} for c in chunk]
+            else:
+                created += len(chunk)  # counted only once the batch has really been sent
         logger.info(f"Batch import: {created} created, {len(errors)} errors")
         return BatchResult(created=created, errors=errors)
 
     def get_stats(self) -> DashboardStats:
         # Every page: one scan call returns at most 1 MB, so a single call undercounts any
         # table larger than that.
-        items = list(self._scan_all(FilterExpression=Attr("is_deleted").eq(False)))
-
-        open_statuses = {"NEW", "IN_PROGRESS", "UNDER_REVIEW", "REOPENED"}
-        today = datetime.now(UTC).strftime("%Y-%m-%d")
-
-        total_open = sum(1 for i in items if i.get("status") in open_statuses)
-        high_value_open = sum(
-            1 for i in items
-            if i.get("status") in open_statuses and (i.get("gms") or {}).get("is_high_value")
-        )
-        resolved_today = sum(
-            1 for i in items
-            if i.get("status") == "RESOLVED" and i.get("updated_at", "").startswith(today)
-        )
-        created_today = sum(1 for i in items if i.get("created_at", "").startswith(today))
-
-        by_status = {}
-        by_category = {}
-        for i in items:
-            s = i.get("status", "UNKNOWN")
-            by_status[s] = by_status.get(s, 0) + 1
-            c = i.get("category", "unknown")
-            by_category[c] = by_category.get(c, 0) + 1
-
-        return DashboardStats(
-            total_open=total_open,
-            resolved_today=resolved_today,
-            created_today=created_today,
-            high_value_open=high_value_open,
-            by_status=by_status,
-            by_category=by_category,
-        )
+        items = self._scan_all(FilterExpression=Attr("is_deleted").eq(False))
+        return make_stats(map(self._from_dynamo, items))
 
     def _scan_all(self, **kwargs) -> Iterator[dict]:
         """Yield items from every page of a scan."""

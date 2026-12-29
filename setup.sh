@@ -27,14 +27,12 @@ detect_os() {
 # ── Python Detection ─────────────────────────────────────────────────────────
 
 find_python() {
-    for cmd in python3.12 python3.11 python3 python; do
-        if command -v "$cmd" &>/dev/null; then
-            version=$("$cmd" --version 2>&1 | grep -oP '\d+\.\d+')
-            if [ "$(echo "$version >= $PYTHON_MIN" | bc -l 2>/dev/null || python3 -c "print(1 if $version >= $PYTHON_MIN else 0)")" = "1" ]; then
-                PYTHON="$cmd"
-                echo "Using Python: $PYTHON ($version)"
-                return 0
-            fi
+    # Python compares its own version: as plain numbers, 3.9 is larger than 3.11.
+    for cmd in python3.13 python3.12 python3.11 python3 python; do
+        if "$cmd" -c "import sys; sys.exit(sys.version_info < (3, 11))" &>/dev/null; then
+            PYTHON="$cmd"
+            echo "Using Python: $PYTHON ($("$cmd" --version 2>&1))"
+            return 0
         fi
     done
     echo "ERROR: Python >= $PYTHON_MIN not found. Please install Python $PYTHON_MIN+"
@@ -143,8 +141,7 @@ EOF
             "dynamodb:DescribeTable"
         ],
         "Resource": [
-            "arn:aws:dynamodb:${AWS_REGION}:${AWS_ACCOUNT_ID}:table/${TABLE_NAME}",
-            "arn:aws:dynamodb:${AWS_REGION}:${AWS_ACCOUNT_ID}:table/${TABLE_NAME}/index/*"
+            "arn:aws:dynamodb:${AWS_REGION}:${AWS_ACCOUNT_ID}:table/${TABLE_NAME}"
         ]
     }]
 }
@@ -176,17 +173,8 @@ EOF
     else
         aws dynamodb create-table \
             --table-name "$TABLE_NAME" \
-            --attribute-definitions \
-                AttributeName=case_id,AttributeType=S \
-                AttributeName=status,AttributeType=S \
-                AttributeName=assignee,AttributeType=S \
-                AttributeName=category,AttributeType=S \
-                AttributeName=created_at,AttributeType=S \
+            --attribute-definitions AttributeName=case_id,AttributeType=S \
             --key-schema AttributeName=case_id,KeyType=HASH \
-            --global-secondary-indexes \
-                "[{\"IndexName\":\"StatusDateIndex\",\"KeySchema\":[{\"AttributeName\":\"status\",\"KeyType\":\"HASH\"},{\"AttributeName\":\"created_at\",\"KeyType\":\"RANGE\"}],\"Projection\":{\"ProjectionType\":\"ALL\"}},
-                  {\"IndexName\":\"AssigneeDateIndex\",\"KeySchema\":[{\"AttributeName\":\"assignee\",\"KeyType\":\"HASH\"},{\"AttributeName\":\"created_at\",\"KeyType\":\"RANGE\"}],\"Projection\":{\"ProjectionType\":\"ALL\"}},
-                  {\"IndexName\":\"CategoryIndex\",\"KeySchema\":[{\"AttributeName\":\"category\",\"KeyType\":\"HASH\"},{\"AttributeName\":\"created_at\",\"KeyType\":\"RANGE\"}],\"Projection\":{\"ProjectionType\":\"ALL\"}}]" \
             --billing-mode PAY_PER_REQUEST \
             --region "$AWS_REGION" \
             --output text --query 'TableDescription.TableArn'
@@ -284,7 +272,8 @@ setup_gcp() {
     fi
 
     # Install Firestore dependency
-    pip install "docket[firestore]" --quiet
+    # From this folder. The name "docket" on PyPI is not this project.
+    pip install -e ".[firestore]" --quiet
 
     # Write env file
     cat > .env <<EOF
@@ -304,7 +293,7 @@ run_app() {
     echo "═══════════════════════════════════════════════════════════════"
     echo "  Starting Docket..."
     echo "  API:      http://localhost:8000"
-    echo "  Frontend: http://localhost:3000 (open separately)"
+    echo "  Frontend: http://localhost:3000"
     echo "═══════════════════════════════════════════════════════════════"
     echo ""
 
@@ -313,12 +302,12 @@ run_app() {
         export $(grep -v '^#' .env | xargs)
     fi
 
-    # Start frontend server in background
-    if command -v python3 &>/dev/null; then
-        python3 -m http.server 3000 --directory frontend &>/dev/null &
-        FRONTEND_PID=$!
-        echo "Frontend serving at http://localhost:3000 (PID: $FRONTEND_PID)"
-    fi
+    # Start the page's server in the background, with the environment's own Python, and stop it
+    # together with the API.
+    python -m http.server 3000 --bind 127.0.0.1 --directory frontend &>/dev/null &
+    FRONTEND_PID=$!
+    trap 'kill "$FRONTEND_PID" 2>/dev/null' EXIT
+    echo "Frontend serving at http://localhost:3000 (PID: $FRONTEND_PID)"
 
     # Identity: with no tokens configured, run in single-user local mode as the OS user and
     # bind to loopback only. To share the API, set CF_API_TOKENS (token:user,...) and CF_HOST.

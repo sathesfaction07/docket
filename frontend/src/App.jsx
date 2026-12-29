@@ -1,5 +1,9 @@
 const { useState, useEffect, useRef, useCallback } = React;
-const API = "http://localhost:8000";
+// Where the API answers: the address in <meta name="docket-api">, or port 8000 of whatever
+// machine served this page. Never taken from the page's own URL, or a link could send the
+// token somewhere else.
+const API = document.querySelector('meta[name="docket-api"]')?.content.replace(/\/+$/, "")
+    || `${location.protocol}//${location.hostname || "localhost"}:8000`;
 const TOKEN_KEY = "caseforge_token";
 
 // Mirrors models.VALID_TRANSITIONS; the server re-checks every transition regardless.
@@ -15,14 +19,15 @@ const TRANSITIONS = {
 const ALL_STATUSES = ["NEW", "IN_PROGRESS", "UNDER_REVIEW", "RESOLVED", "ESCALATED", "CLOSED", "REOPENED"];
 
 // -- identity ------------------------------------------------------------------------
-// The token is kept per tab (sessionStorage) so two tabs can be two different people, and
-// remembered (localStorage) as the default for new tabs. Never put it in the URL.
+// The token is kept in this tab only (sessionStorage), so two tabs can be two different people
+// and closing the tab signs out. Never put it in the URL.
+try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* earlier versions left a copy here */ }
 function readToken() {
-    try { return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY); }
+    try { return sessionStorage.getItem(TOKEN_KEY); }
     catch (e) { return null; }
 }
 function storeToken(token) {
-    try { sessionStorage.setItem(TOKEN_KEY, token); localStorage.setItem(TOKEN_KEY, token); }
+    try { sessionStorage.setItem(TOKEN_KEY, token); }
     catch (e) { /* storage blocked: the token lasts until reload */ }
 }
 function authHeaders(extra = {}) {
@@ -38,6 +43,21 @@ function apiFetch(path, opts = {}) {
         if (resp.status === 401) window.dispatchEvent(new Event("caseforge:unauthorized"));
         return resp;
     });
+}
+// What went wrong, in words, from any refused response.
+async function reason(resp) {
+    const body = await resp.json().catch(() => ({}));
+    const d = body.detail;
+    if (typeof d === "string") return d;
+    if (Array.isArray(d)) return d.map(e => `${(e.loc || []).slice(1).join(" ")}: ${e.msg}`).join("; ");
+    return d?.message || `The server refused (${resp.status})`;
+}
+const NO_SERVER = "The server does not answer. What you see may be out of date.";
+// The filters that are set, as a query. An unticked box is `undefined`, which must not be sent.
+function filterParams(filters) {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => { if (v) params.set(k, v); });
+    return params;
 }
 const ifMatch = c => ({ "If-Match": `"v${c.version}"` });
 
@@ -158,6 +178,10 @@ function App() {
 function Workspace({ onSwitchUser }) {
     const [view, setView] = useState("list");
     const [cases, setCases] = useState([]);
+    const [total, setTotal] = useState(0);
+    const [cursor, setCursor] = useState(null);
+    const [listError, setListError] = useState(null);
+    const [users, setUsers] = useState([]);
     const [stats, setStats] = useState(null);
     const [me, setMe] = useState(null);
     const [filters, setFilters] = useState({});
@@ -169,6 +193,9 @@ function Workspace({ onSwitchUser }) {
     const [toasts, setToasts] = useState([]);
     const [flashing, setFlashing] = useState({});
     const listAsOf = useRef(0);
+    const shown = useRef(0); // how many cases are on screen, kept when the list reloads
+    const lastLoad = useRef(0);
+    shown.current = cases.length;
     const ownWrites = useRef(new Set()); // "case_id:version" this tab produced
     const meRef = useRef(null);
     const selectedRef = useRef(null);
@@ -178,19 +205,30 @@ function Workspace({ onSwitchUser }) {
     selectedRef.current = selectedId;
 
     useEffect(() => {
-        apiFetch(`/api/me`).then(r => r.json()).then(m => { meRef.current = m; setMe(m); });
-        apiFetch(`/api/categories`).then(r => r.json()).then(setCategories);
+        const get = path => apiFetch(path).then(r => (r.ok ? r.json() : Promise.reject(r)));
+        get(`/api/me`).then(m => { meRef.current = m; setMe(m); }).catch(() => {});
+        get(`/api/categories`).then(setCategories).catch(() => {});
+        get(`/api/users`).then(d => setUsers(d.users)).catch(() => {});
     }, []);
 
-    const loadCases = useCallback(() => {
-        const params = new URLSearchParams();
-        Object.entries(filtersRef.current).forEach(([k, v]) => { if (v) params.set(k, v); });
-        return apiFetch(`/api/cases?${params}`).then(r => r.json()).then(d => {
-            listAsOf.current = d.as_of_event || 0;
-            setCases(d.cases || []);
-        });
+    const loadCases = useCallback(async (after = null) => {
+        const params = filterParams(filtersRef.current);
+        params.set("page_size", after ? 50 : Math.min(200, Math.max(50, shown.current)));
+        if (after) params.set("cursor", after);
+        const mine = ++lastLoad.current;
+        try {
+            const resp = await apiFetch(`/api/cases?${params}`);
+            const error = resp.ok ? null : await reason(resp);
+            const d = resp.ok ? await resp.json() : null;
+            if (mine !== lastLoad.current) return; // a newer question was asked meanwhile
+            setListError(error);
+            if (!d) return;
+            if (!after) listAsOf.current = d.as_of_event || 0;
+            setCases(cs => (after ? [...cs, ...d.cases.filter(n => !cs.some(c => c.case_id === n.case_id))] : d.cases));
+            setCursor(d.cursor); setTotal(d.total);
+        } catch (e) { if (mine === lastLoad.current) setListError(NO_SERVER); }
     }, []);
-    const loadStats = useCallback(() => apiFetch(`/api/stats`).then(r => r.json()).then(setStats), []);
+    const loadStats = useCallback(() => apiFetch(`/api/stats`).then(r => (r.ok ? r.json() : null)).then(s => s && setStats(s)).catch(() => {}), []);
 
     useEffect(() => { loadCases(); }, [filters]);
 
@@ -236,8 +274,11 @@ function Workspace({ onSwitchUser }) {
         if (event.type === "case.updated") {
             setCases(cs => cs.map(c => (c.case_id === event.case_id && event.case.version > c.version ? event.case : c)));
             if (!mine) flash(event.case_id);
+            // With a filter on, the change may have moved the case into or out of the list.
+            if (filterParams(filtersRef.current).toString()) soon("list", loadCases);
         } else if (event.type === "case.deleted") {
             setCases(cs => cs.filter(c => c.case_id !== event.case_id));
+            soon("list", loadCases);
         } else if (event.type === "case.created" || event.type === "cases.imported") {
             soon("list", loadCases); // the server applies the filters
         }
@@ -256,15 +297,15 @@ function Workspace({ onSwitchUser }) {
         if (resp.status === 409) {
             toast(`${c.product_id} changed since you loaded it; not deleted. Review it and try again.`);
             loadCases();
-        }
+        } else if (!resp.ok) toast(`${c.product_id} was not deleted. ${await reason(resp)}`);
     }
 
     async function exportData(format) {
-        const params = new URLSearchParams(filters);
+        const params = filterParams(filters);
         params.set("format", format);
         // A plain link cannot carry the Authorization header, so download through fetch.
         const resp = await apiFetch(`/api/export?${params}`);
-        if (!resp.ok) return;
+        if (!resp.ok) { toast(`Nothing exported. ${await reason(resp)}`); return; }
         const url = URL.createObjectURL(await resp.blob());
         const a = document.createElement("a");
         a.href = url;
@@ -318,7 +359,9 @@ function Workspace({ onSwitchUser }) {
 
                 {view === "list" && (
                     <div className="fade-in space-y-4">
-                        <SearchBar filters={filters} setFilters={setFilters} />
+                        <SearchBar filters={filters} setFilters={setFilters} categories={categories} />
+                        {listError && <div className="banner banner-error" role="alert"><span>{listError}</span><button onClick={() => loadCases()} className="btn-ghost">Try again</button></div>}
+                        {!listError && <p className="text-[11px] text-slate-500">{cases.length < total ? `Showing the newest ${cases.length} of ${total} cases` : `${total} case${total === 1 ? "" : "s"}`}</p>}
                         <div className="space-y-2">
                             {cases.map(c => (
                                 <div key={c.case_id} data-case={c.product_id} className={`card p-4 flex items-center justify-between cursor-pointer transition ${c.gms?.is_high_value ? "high-value" : ""} ${flashing[c.case_id] ? "flash" : ""}`} onClick={() => openCase(c)}>
@@ -335,7 +378,8 @@ function Workspace({ onSwitchUser }) {
                                     </div>
                                 </div>
                             ))}
-                            {cases.length === 0 && <p className="text-sm text-slate-500 text-center py-8">No cases match your filters</p>}
+                            {cursor && <button onClick={() => loadCases(cursor)} className="btn-ghost w-full">Show more</button>}
+                            {cases.length === 0 && !listError && <p className="text-sm text-slate-500 text-center py-8">No cases match your filters</p>}
                         </div>
                     </div>
                 )}
@@ -343,6 +387,7 @@ function Workspace({ onSwitchUser }) {
                 {view === "detail" && selectedCase && (
                     <CaseDetail
                         c={selectedCase}
+                        users={users}
                         notice={selectedNotice}
                         clearNotice={() => setSelectedNotice(null)}
                         canModify={canModify(selectedCase)}
@@ -374,24 +419,33 @@ function StatCard({ label, value, color }) {
     );
 }
 
-function SearchBar({ filters, setFilters }) {
+// Every box shows the filter that is really on, also after coming back from another view.
+function SearchBar({ filters, setFilters, categories }) {
+    const box = "px-3 py-1.5 text-xs";
+    const field = key => ({ value: filters[key] || "", onChange: e => setFilters(f => ({ ...f, [key]: e.target.value })) });
     return (
         <div className="card p-4 flex flex-wrap gap-3 items-center">
-            <input placeholder="Product ID" className="bg-white/3 border border-white/8 rounded-lg px-3 py-1.5 text-xs w-32 outline-none focus:border-accent/40" onChange={e => setFilters(f => ({ ...f, product_id: e.target.value }))} />
-            <input placeholder="Assignee" className="bg-white/3 border border-white/8 rounded-lg px-3 py-1.5 text-xs w-28 outline-none focus:border-accent/40" onChange={e => setFilters(f => ({ ...f, assignee: e.target.value }))} />
-            <select className="bg-white/3 border border-white/8 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-accent/40 text-slate-300" onChange={e => setFilters(f => ({ ...f, status: e.target.value }))}>
+            <input placeholder="Product ID" className={`${box} w-32`} {...field("product_id")} />
+            <input placeholder="Assignee" className={`${box} w-28`} {...field("assignee")} />
+            <input placeholder="Description" className={`${box} w-36`} {...field("description_contains")} />
+            <input placeholder="Market" className={`${box} w-20`} {...field("marketplace")} />
+            <select aria-label="Category" className={`${box} w-40`} {...field("category")}>
+                <option value="">All categories</option>
+                {categories.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <select aria-label="Status" className={box} {...field("status")}>
                 <option value="">All Status</option>
                 {ALL_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
             </select>
             <label className="flex items-center gap-1 text-[11px] text-slate-400">
-                <input type="checkbox" className="accent-amber-400" onChange={e => setFilters(f => ({ ...f, is_high_value: e.target.checked || undefined }))} />
+                <input type="checkbox" className="accent-amber-400" checked={!!filters.is_high_value} onChange={e => setFilters(f => ({ ...f, is_high_value: e.target.checked || undefined }))} />
                 High Value Only
             </label>
         </div>
     );
 }
 
-function CaseDetail({ c, notice, clearNotice, canModify, onChanged, onBack }) {
+function CaseDetail({ c, users, notice, clearNotice, canModify, onChanged, onBack }) {
     const [noteText, setNoteText] = useState("");
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState(c.description);
@@ -428,16 +482,20 @@ function CaseDetail({ c, notice, clearNotice, canModify, onChanged, onBack }) {
                 if (editing) setBaseVersion(current.version);
                 return null;
             }
-            if (!resp.ok) { setError(typeof body.detail === "string" ? body.detail : `Request failed (${resp.status})`); return null; }
+            if (!resp.ok) { setError(await reason({ status: resp.status, json: async () => body })); return null; }
             setConflict(null); clearNotice();
             const updated = body.case || body;
             onChanged(updated);
             return updated;
+        } catch (e) {
+            setError("Not saved: the server does not answer.");
+            return null;
         } finally { setBusy(false); }
     }
 
     // The buttons render from the live case, so the version on screen is the one decided on.
     const transition = to => send(`/api/cases/${c.case_id}/status`, { method: "POST", body: JSON.stringify({ new_status: to }) }, { version: c.version });
+    const handOver = to => send(`/api/cases/${c.case_id}`, { method: "PATCH", body: JSON.stringify({ assignee: to }) }, { version: c.version });
     async function addNote() {
         if (!noteText.trim()) return;
         if (await send(`/api/cases/${c.case_id}/notes`, { method: "POST", body: JSON.stringify({ text: noteText }) }, { version: null })) setNoteText("");
@@ -505,7 +563,13 @@ function CaseDetail({ c, notice, clearNotice, canModify, onChanged, onBack }) {
                 )}
 
                 <div className="grid grid-cols-3 gap-4 text-[11px]">
-                    <div><span className="text-slate-500">Assignee:</span> <span className="text-slate-300">{c.assignee}</span></div>
+                    <div><span className="text-slate-500">Assignee:</span>{" "}
+                        {canModify && users.length > 1 ? (
+                            <select aria-label="Assignee" disabled={busy} value={c.assignee} onChange={e => handOver(e.target.value)}>
+                                {[...new Set([c.assignee, ...users])].map(u => <option key={u} value={u}>{u}</option>)}
+                            </select>
+                        ) : <span className="text-slate-300">{c.assignee}</span>}
+                    </div>
                     <div><span className="text-slate-500">Source:</span> <span className="text-slate-300">{c.source}</span></div>
                     <div><span className="text-slate-500">Updated:</span> <span className="text-slate-300 font-mono">{c.updated_at?.slice(0, 16).replace("T", " ")}</span></div>
                 </div>
@@ -556,7 +620,7 @@ function CaseDetail({ c, notice, clearNotice, canModify, onChanged, onBack }) {
                     <div className="space-y-2">
                         {c.edit_history.map((h, i) => (
                             <div key={i} className="text-[11px] text-slate-400">
-                                <span className="text-slate-300">{h.changed_by}</span> changed <span className="font-mono">{h.field}</span>
+                                <span className="text-slate-300">{h.changed_by}</span> changed <span className="font-mono">{h.field}</span>: <del className="text-slate-600">{h.old_value}</del> → <span className="text-slate-300">{h.new_value}</span>
                                 <span className="text-slate-600 font-mono"> · {h.timestamp?.slice(0, 16).replace("T", " ")}</span>
                             </div>
                         ))}
@@ -568,24 +632,34 @@ function CaseDetail({ c, notice, clearNotice, canModify, onChanged, onBack }) {
 }
 
 function CreateForm({ categories, onCreated }) {
-    const [form, setForm] = useState({ product_id: "", category: "", marketplace: ["US"], description: "", source: "manual", gms: {} });
+    const [form, setForm] = useState({ product_id: "", category: "", marketplace: "US", description: "", source: "manual", gms: {} });
     const [catSearch, setCatSearch] = useState("");
     const [gmsTotal, setGmsTotal] = useState(0);
 
     function updateGms(field, value) {
         const gms = { ...form.gms, [field]: parseFloat(value) || 0 };
-        const total = ((gms.shipped_units || 0) * (gms.unit_price || 0)) + (gms.shipping_charge || 0) + (gms.gift_wrap_charge || 0) + (gms.price_discount || 0) + (gms.shipping_discount || 0) + (gms.gift_wrap_discount || 0);
+        const total = ((gms.shipped_units || 0) * (gms.unit_price || 0)) + (gms.shipping_charge || 0) + (gms.gift_wrap_charge || 0) + 0 - Math.abs(gms.price_discount || 0) - Math.abs(gms.shipping_discount || 0) - Math.abs(gms.gift_wrap_discount || 0);
         setForm(f => ({ ...f, gms }));
         setGmsTotal(total);
     }
 
+    const [error, setError] = useState(null);
+    const [busy, setBusy] = useState(false);
+
     async function submit() {
+        setBusy(true); setError(null);
+        try { await create(); }
+        catch (e) { setError("Not created: the server does not answer. Nothing you typed is lost."); }
+        finally { setBusy(false); }
+    }
+    async function create() {
         const resp = await apiFetch(`/api/cases`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(form),
+            body: JSON.stringify({ ...form, marketplace: form.marketplace.split(",") }),
         });
         if (resp.ok) onCreated();
+        else setError(await reason(resp));
     }
 
     const filteredCats = categories.filter(c => c.toLowerCase().includes(catSearch.toLowerCase())).slice(0, 8);
@@ -611,6 +685,10 @@ function CreateForm({ categories, onCreated }) {
                 </div>
             </div>
             <div>
+                <label className="text-[10px] uppercase tracking-wider text-slate-500 block mb-1">Marketplaces * (codes with commas between them)</label>
+                <input value={form.marketplace} onChange={e => setForm(f => ({ ...f, marketplace: e.target.value }))} placeholder="US, CA, DE" className="w-full" />
+            </div>
+            <div>
                 <label className="text-[10px] uppercase tracking-wider text-slate-500 block mb-1">Description *</label>
                 <textarea value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} className="w-full bg-white/3 border border-white/8 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-accent/40 resize-none" />
             </div>
@@ -624,16 +702,17 @@ function CreateForm({ categories, onCreated }) {
                     </div>
                 </div>
                 <div className="grid grid-cols-4 gap-2">
-                    {[["shipped_units", "Units"], ["unit_price", "Price ($)"], ["shipping_charge", "Ship $"], ["gift_wrap_charge", "Gift $"], ["price_discount", "Price Disc"], ["shipping_discount", "Ship Disc"], ["gift_wrap_discount", "Gift Disc"]].map(([field, label]) => (
+                    {[["shipped_units", "Units"], ["unit_price", "Price ($)"], ["shipping_charge", "Ship $"], ["gift_wrap_charge", "Gift $"], ["price_discount", "Price Disc −"], ["shipping_discount", "Ship Disc −"], ["gift_wrap_discount", "Gift Disc −"]].map(([field, label]) => (
                         <div key={field}>
                             <label className="text-[9px] text-slate-600 block">{label}</label>
-                            <input type="number" step="0.01" onChange={e => updateGms(field, e.target.value)} className="w-full bg-white/3 border border-white/8 rounded-lg px-2 py-1.5 text-[11px] font-mono outline-none focus:border-accent/40" />
+                            <input type="number" step="0.01" min="0" aria-label={label} onChange={e => updateGms(field, e.target.value)} className="w-full bg-white/3 border border-white/8 rounded-lg px-2 py-1.5 text-[11px] font-mono outline-none focus:border-accent/40" />
                         </div>
                     ))}
                 </div>
             </div>
 
-            <button onClick={submit} disabled={!form.product_id || !form.category || !form.description} className="w-full bg-accent hover:bg-accent/90 text-surface font-semibold text-sm py-3 rounded-xl transition shadow-[0_0_20px_-5px_rgba(0,212,170,0.3)] disabled:opacity-40">
+            {error && <div className="banner banner-error" role="alert"><span>{error}</span></div>}
+            <button onClick={submit} disabled={busy || !form.product_id || !form.category || !form.description} className="w-full bg-accent hover:bg-accent/90 text-surface font-semibold text-sm py-3 rounded-xl transition shadow-[0_0_20px_-5px_rgba(0,212,170,0.3)] disabled:opacity-40">
                 Create Case
             </button>
         </div>
@@ -647,15 +726,22 @@ function ImportView({ onDone }) {
     async function handleUpload(file) {
         const formData = new FormData();
         formData.append("file", file);
-        const resp = await apiFetch(`/api/import`, { method: "POST", body: formData });
-        const data = await resp.json();
-        setResult(data);
+        setResult(null);
+        try {
+            const resp = await apiFetch(`/api/import`, { method: "POST", body: formData });
+            setResult(resp.ok ? await resp.json() : { imported: 0, errors: [], refused: await reason(resp) });
+        } catch (e) {
+            setResult({ imported: 0, errors: [], refused: "The server stopped answering. Look at the list before you try again: some cases may have been saved." });
+        }
+        fileRef.current.value = ""; // so the corrected file can be chosen again
     }
 
     return (
         <div className="fade-in card glow p-6 space-y-4">
             <h2 className="text-lg font-semibold">Import Cases from CSV</h2>
-            <div className="text-center py-8 cursor-pointer" onClick={() => fileRef.current?.click()}>
+            <div className="text-center py-8 cursor-pointer" onClick={() => fileRef.current?.click()}
+                onDragOver={e => e.preventDefault()}
+                onDrop={e => { e.preventDefault(); e.dataTransfer.files[0] && handleUpload(e.dataTransfer.files[0]); }}>
                 <div className="text-accent text-2xl mb-2">⬆</div>
                 <p className="text-sm text-slate-300">Drop CSV or click to browse</p>
                 <p className="text-[10px] text-slate-500 mt-1">Columns: product_id, category, marketplace, description, shipped_units, unit_price, ...</p>
@@ -664,7 +750,13 @@ function ImportView({ onDone }) {
             {result && (
                 <div className="bg-white/3 rounded-xl p-4">
                     <p className="text-sm text-accent">{result.imported} cases imported</p>
-                    {result.errors?.length > 0 && <p className="text-xs text-red-400 mt-1">{result.errors.length} errors</p>}
+                    {result.refused && <p className="text-xs text-red-400 mt-1">{result.refused}</p>}
+                    {result.errors?.length > 0 && (
+                        <div className="text-xs text-red-400 mt-2">
+                            <p>{result.errors.length} row{result.errors.length === 1 ? " was" : "s were"} not imported:</p>
+                            <ul className="mt-1 max-h-48 overflow-auto">{result.errors.map((e, i) => <li key={i}>Line {e.row}: {e.error}</li>)}</ul>
+                        </div>
+                    )}
                     <button onClick={onDone} className="text-xs text-accent mt-3">← Back to list</button>
                 </div>
             )}

@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CF_")
 
-    database_backend: str = "dynamodb"  # "dynamodb" | "firestore"
+    database_backend: str = "dynamodb"  # "dynamodb" | "firestore" | "memory"
     aws_region: str = "us-east-1"
     dynamodb_table: str = "Docket"
     gcp_project: str = ""
