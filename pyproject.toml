@@ -12,7 +12,14 @@ dependencies = [
     "boto3>=1.34",
     "pydantic-settings>=2.3",
     "python-multipart>=0.0.9",
+    # The public holidays of each country, kept up to date by its own project.
+    "holidays>=0.50",
+    # Windows has no time zone data of its own.
+    "tzdata>=2024.1",
 ]
+
+[project.scripts]
+docket = "case_forge.cli:main"
 
 [project.optional-dependencies]
 firestore = ["google-cloud-firestore>=2.16"]

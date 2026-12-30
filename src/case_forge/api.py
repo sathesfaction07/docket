@@ -29,14 +29,19 @@ from .auth import can_delete, can_modify, is_admin, known_users, resolve_user
 from .config import settings
 from .database import VersionConflictError, get_database
 from .database.base import parse_cursor
+from .deadlines import clock_start, explain, promise, received, view
+from .deadlines import state as deadline_state
+from .desks import NoCalendarError, desks, find_desk
 from .events import ChangeFeed, event_stream
 from .models import (
+    FINISHED,
     GMS,
     VALID_TRANSITIONS,
     Case,
     CaseCreate,
     CaseFilters,
     CaseUpdate,
+    Due,
     EditRecord,
     NoteAdd,
     Status,
@@ -136,7 +141,7 @@ def conflict(current: Case | None, expected: int) -> HTTPException:
                 f"Case changed since you loaded it (you had version {expected}, "
                 f"it is now version {current.version})."
             ),
-            "current": current.model_dump(mode="json"),
+            "current": view(current),
         },
     )
 
@@ -187,7 +192,7 @@ def publish_case(type_: str, user: str, case: Case, **change) -> None:
         user,
         case_id=case.case_id,
         version=case.version,
-        case=case.model_dump(mode="json"),
+        case=view(case),
         change=change,
     )
 
@@ -234,8 +239,16 @@ def presence(user: User):
 
 
 def new_case(req: CaseCreate, user: str) -> Case:
+    """Raises NoCalendarError when the deadline that was asked for can't be worked out."""
+    now = datetime.now(UTC)
+    if req.due_hours and not req.desk:
+        raise NoCalendarError("due_hours needs a desk: working hours are an office's hours")
+    start = received(req.received_at, find_desk(req.desk) if req.desk else None, now)
+    due = promise(req.desk, req.due_hours, start) if req.desk else {}
     return Case(
-        **req.model_dump(exclude={"gms"}),
+        **req.model_dump(exclude={"gms", "desk", "due_hours", "received_at"}),
+        **due,
+        received_at=start.isoformat(),
         gms=GMS(**req.gms.model_dump()),
         assignee=user,
         created_by=user,
@@ -243,7 +256,7 @@ def new_case(req: CaseCreate, user: str) -> Case:
             {
                 "from": None,
                 "to": "NEW",
-                "timestamp": datetime.now(UTC).isoformat(),
+                "timestamp": now.isoformat(),
                 "changed_by": user,
             }
         ],
@@ -252,11 +265,14 @@ def new_case(req: CaseCreate, user: str) -> Case:
 
 @app.post("/api/cases", status_code=201)
 def create_case(req: CaseCreate, user: User, response: Response):
-    case = new_case(req, user)
+    try:
+        case = new_case(req, user)
+    except NoCalendarError as e:
+        raise HTTPException(400, str(e)) from None
     db.create_case(case)
     publish_case("case.created", user, case)
     response.headers["ETag"] = etag(case)
-    return case.model_dump()
+    return view(case)
 
 
 def moment(value: str | None, name: str, day_ends: bool = False) -> str | None:
@@ -282,12 +298,19 @@ def case_filters(
     description_contains: str | None = None,
     created_after: str | None = None,
     created_before: str | None = None,
+    desk: str | None = None,
+    due: str | None = None,
+    sort: Literal["newest", "due"] = "newest",
 ) -> CaseFilters:
     """The filters of the list and of the export, so that a file holds what the screen showed."""
     try:
         statuses = [Status(s.strip().upper()) for s in (status or "").split(",") if s.strip()]
     except ValueError as e:
         raise HTTPException(400, f"{e}. Known: {', '.join(Status)}") from None
+    try:
+        dues = [Due(d.strip().lower()) for d in (due or "").split(",") if d.strip()]
+    except ValueError as e:
+        raise HTTPException(400, f"{e}. Known: {', '.join(Due)}") from None
     return CaseFilters(
         product_id=product_id,
         assignee=assignee,
@@ -298,6 +321,9 @@ def case_filters(
         description_contains=description_contains,
         created_after=moment(created_after, "created_after"),
         created_before=moment(created_before, "created_before", day_ends=True),
+        desk=desk,
+        due=dues or None,
+        sort=sort,
     )
 
 
@@ -308,7 +334,7 @@ PageSize = Annotated[int, Query(ge=1, le=200)]
 def one_page(filters: CaseFilters, page_size: int, cursor: str | None) -> dict:
     if cursor:
         try:
-            parse_cursor(cursor)
+            parse_cursor(cursor, filters.sort)
         except ValueError as e:
             raise HTTPException(400, f"cursor is {e}") from None
     # Read BEFORE the cases. Read after them, it also covered a change made in between that
@@ -316,7 +342,7 @@ def one_page(filters: CaseFilters, page_size: int, cursor: str | None) -> dict:
     as_of = feed.last_seq
     page = db.list_cases(filters.model_copy(update={"page_size": page_size, "cursor": cursor}))
     return {
-        "cases": [c.model_dump() for c in page.items],
+        "cases": [view(c) for c in page.items],
         "cursor": page.cursor,
         "count": len(page.items),
         "total": page.total,
@@ -346,13 +372,58 @@ def users(user: User):
     return {"users": known_users()}
 
 
+@app.get("/api/desks")
+def list_desks(user: User):
+    now = datetime.now(UTC)
+    return [
+        {"name": d.name, "hours": d.hours, "open_now": d.is_open(now)} for d in desks().values()
+    ]
+
+
+@app.get("/api/deadline")
+def deadline(
+    user: User,
+    desk: str,
+    hours: Annotated[float | None, Query(gt=0, le=2000)] = None,
+    received_at: datetime | None = None,
+):
+    """When a case would be due, and why, before anybody creates it."""
+    try:
+        office = find_desk(desk)
+        start = received(received_at, office, datetime.now(UTC))
+        return explain(office, hours or settings.due_hours, start)
+    except NoCalendarError as e:
+        raise HTTPException(400, str(e)) from None
+
+
 @app.get("/api/cases/{case_id}")
 def get_case(case_id: str, user: User, response: Response):
     case = db.get_case(case_id)
     if not case:
         raise HTTPException(404, "Case not found")
     response.headers["ETag"] = etag(case)
-    return case.model_dump()
+    return view(case)
+
+
+def with_deadline(case: Case, requested: dict) -> dict:
+    """The requested changes, with the new deadline if they change it.
+
+    Handing a case to another office does not move its deadline: whoever is waiting for the answer
+    was promised that moment. Only a first office, or an admin who changes the hours, sets one.
+    """
+    desk = requested.get("desk") or case.desk
+    if "due_hours" not in requested and (case.due_at or "desk" not in requested):
+        return requested
+    if desk is None:
+        raise HTTPException(400, "due_hours needs a desk: working hours are an office's hours")
+    if case.status in FINISHED:
+        # Or a missed deadline could be turned into a kept one afterwards.
+        raise HTTPException(400, "This case is finished, so its deadline can't change any more")
+    try:
+        hours = requested.get("due_hours") or case.due_hours
+        return requested | promise(desk, hours, clock_start(case))
+    except NoCalendarError as e:
+        raise HTTPException(400, str(e)) from None
 
 
 @app.patch("/api/cases/{case_id}")
@@ -368,13 +439,20 @@ def update_case(
     requested = req.model_dump(exclude_none=True, exclude_unset=True)
     if "assignee" in requested and requested["assignee"] not in known_users():
         raise HTTPException(400, f"Nobody called {requested['assignee']!r} can sign in")
+    try:
+        if "desk" in requested:
+            requested["desk"] = find_desk(requested["desk"]).name
+    except NoCalendarError as e:
+        raise HTTPException(400, str(e)) from None
 
     def build(case: Case) -> dict | None:
         if not can_modify(user, case.assignee):
             raise HTTPException(403, "You can only modify your own cases")
+        if "due_hours" in requested and not is_admin(user):
+            raise HTTPException(403, "Only an admin can change what was promised")
         updates: dict = {}
         edits = list(case.edit_history)
-        for field, new_value in requested.items():
+        for field, new_value in with_deadline(case, requested).items():
             if field == "gms":
                 old_value = case.gms.model_dump()
                 new_value = GMS(**{**old_value, **new_value}).model_dump()
@@ -401,7 +479,7 @@ def update_case(
         changed = [e["field"] for e in after.edit_history[len(before.edit_history) :]]
         publish_case("case.updated", user, after, fields=changed)
     response.headers["ETag"] = etag(after)
-    return after.model_dump()
+    return view(after)
 
 
 @app.post("/api/cases/{case_id}/status")
@@ -437,6 +515,23 @@ def transition_status(
             updates["resolution"] = req.resolution
         if req.resolution_notes:
             updates["resolution_notes"] = req.resolution_notes
+        if req.new_status is Status.REOPENED and case.desk:
+            # A new clock. The old deadline stays in the history, so a missed one can't be erased
+            # by opening the case again.
+            try:
+                due = promise(case.desk, case.due_hours, datetime.fromisoformat(now))
+            except NoCalendarError as e:
+                raise HTTPException(400, str(e)) from None
+            updates["due_at"] = due["due_at"]
+            updates["edit_history"] = [
+                *case.edit_history,
+                EditRecord(
+                    field="due_at",
+                    old_value=f"{case.due_at} ({deadline_state(case)})",
+                    new_value=due["due_at"],
+                    changed_by=user,
+                ).model_dump(),
+            ]
         return updates
 
     before, after = apply_write(case_id, parse_if_match(if_match), build)
@@ -444,7 +539,7 @@ def transition_status(
         "case.updated", user, after, status=[before.status.value, after.status.value]
     )
     response.headers["ETag"] = etag(after)
-    return after.model_dump()
+    return view(after)
 
 
 @app.post("/api/cases/{case_id}/notes")
@@ -463,7 +558,7 @@ def add_note(case_id: str, req: NoteAdd, user: User, response: Response):
     _, after = apply_write(case_id, None, build, attempts=NOTE_WRITE_ATTEMPTS)
     publish_case("case.updated", user, after, note=True)
     response.headers["ETag"] = etag(after)
-    return {"status": "added", "note_count": len(after.notes), "case": after.model_dump()}
+    return {"status": "added", "note_count": len(after.notes), "case": view(after)}
 
 
 @app.delete("/api/cases/{case_id}")
@@ -494,6 +589,7 @@ def delete_case(case_id: str, user: User, if_match: Annotated[str | None, Header
 
 GMS_COLUMNS = tuple(f for f in GMS.model_fields)
 CASE_COLUMNS = ("product_id", "category", "marketplace", "description")
+DEADLINE_COLUMNS = ("desk", "due_hours", "received_at")
 
 
 def why(e: ValidationError) -> str:
@@ -530,11 +626,15 @@ def import_csv(user: User, file: UploadFile = File(...)):
                     description=row["description"],
                     source=(row.get("source") or "").strip() or "import",
                     gms={c: row[c].strip() for c in GMS_COLUMNS if (row.get(c) or "").strip()},
+                    **{c: row[c] for c in DEADLINE_COLUMNS if (row.get(c) or "").strip()},
                 )
+                case = new_case(req, user)
             except ValidationError as e:
                 errors.append({"row": reader.line_num, "error": why(e)})
                 continue
-            case = new_case(req, user)
+            except NoCalendarError as e:
+                errors.append({"row": reader.line_num, "error": str(e)})
+                continue
             cases[case.case_id], rows[case.case_id] = case, reader.line_num
     except csv.Error as e:
         raise HTTPException(400, f"Cannot be read as CSV near line {reader.line_num}: {e}") from e
@@ -555,16 +655,18 @@ def plain_cell(text: str) -> str:
 def export_cases(user: User, filters: Filters, format: Literal["csv", "json"] = "csv"):
     page = db.list_cases(filters.model_copy(update={"page_size": sys.maxsize}))
     if format == "json":
-        return [c.model_dump() for c in page.items]
+        return [view(c) for c in page.items]
 
     output = io.StringIO()
     fieldnames = [
         "case_id", "product_id", "category", "marketplace", "status", "assignee",
         "description", "t4w_gms", "is_high_value", "created_at",
+        "desk", "received_at", "due_at", "deadline", "working_hours_left", "waited_hours",
     ]
     writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for c in page.items:
+        shown = view(c)["deadline"]
         writer.writerow({
             "case_id": c.case_id,
             "product_id": plain_cell(c.product_id),
@@ -576,6 +678,12 @@ def export_cases(user: User, filters: Filters, format: Literal["csv", "json"] = 
             "t4w_gms": c.gms.t4w_gms,
             "is_high_value": c.gms.is_high_value,
             "created_at": c.created_at,
+            "desk": plain_cell(c.desk or ""),
+            "received_at": c.received_at,
+            "due_at": c.due_at,
+            "deadline": shown["state"],
+            "working_hours_left": shown["hours_left"],
+            "waited_hours": shown["waited_hours"],
         })
 
     return StreamingResponse(
@@ -595,6 +703,12 @@ def dashboard_stats(user: User):
         "high_value_open": stats.high_value_open,
         "by_status": stats.by_status,
         "by_category": stats.by_category,
+        "late": stats.late,
+        "due_soon": stats.due_soon,
+        "no_deadline": stats.no_deadline,
+        "kept": stats.kept,
+        "missed": stats.missed,
+        "longest_kept_wait_hours": stats.longest_kept_wait_hours,
     }
 
 

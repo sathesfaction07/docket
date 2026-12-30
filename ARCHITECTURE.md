@@ -45,6 +45,8 @@ Docket is a case lifecycle management system for compliance operations. It track
 │  │   GET  /api/export?filters    → CSV/JSON export                    │  │
 │  │   GET  /api/stats             → Dashboard aggregates               │  │
 │  │   GET  /api/categories        → 74 product categories from JSON    │  │
+│  │   GET  /api/desks             → Offices and which are open now     │  │
+│  │   GET  /api/deadline          → When it would be due, and why      │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
 │  ┌─────────────────┐       ┌──────────────────┐                        │
@@ -164,7 +166,7 @@ Admin list comes from `settings.admin_users` (comma-separated string, default `"
 - REOPENED → {IN_PROGRESS}
 - CLOSED → {} (terminal state)
 
-**Case** — Full document model with UUID primary key (`case_id`), product_id (immutable), category, marketplace (list), description, source, assignee, status, gms (nested GMS model), resolution, resolution_notes, notes (list of dicts), status_history (list of dicts), edit_history (list of EditRecord dicts), timestamps (created_at, updated_at), soft-delete flags (is_deleted, deleted_by, deleted_at), created_by.
+**Case** — Full document model with UUID primary key (`case_id`), product_id (immutable), category, marketplace (list), description, source, assignee, status, gms (nested GMS model), resolution, resolution_notes, notes (list of dicts), status_history (list of dicts), edit_history (list of EditRecord dicts), timestamps (created_at, updated_at), soft-delete flags (is_deleted, deleted_by, deleted_at), created_by, and the promise (desk, due_hours, due_at, received_at).
 
 ### 5. Storage Backends (`src/case_forge/database/`)
 
@@ -200,6 +202,33 @@ Admin list comes from `settings.admin_users` (comma-separated string, default `"
 | DynamoDB | Scan-based (no GSIs implemented). FilterExpression on every list_cases(). PK = case_id only. | Eventual (default) | Scan entire table + filter in request. Client-side description/product_id substring match. | AWS-native deployments. <10K cases. Serverless Lambda + DynamoDB combo. |
 | Firestore | Document model. Equality and `in` filters only, served by automatic single-field indexes; sorting and paging in Python, so no composite index is needed. | Strong by default | Indexed queries for structured fields. Client-side partial string match. | Google Cloud deployments. `on_snapshot()` listeners are a natural shared feed for multi-instance live sync. Multi-region replication out-of-box. |
 | Memory | Dict behind a lock. | Strong (single process) | Python filtering and sorting. | Demos, local development, tests. Data lasts until the process stops. |
+
+---
+
+## Deadlines
+
+`desks.py` knows when an office is open; `deadlines.py` knows what that means for a case.
+
+```
+desks.json ─► Desk (country, region, zone, hours, days, own days off)
+                │  due(start, hours)            walk the open days, spend the hours
+                │  working_hours(start, end)    the same walk, counting
+                │  why_closed(day)              "weekend", "Good Friday", or None
+                ▼
+Case.due_at (stored) ─► state(): late | soon | on_time | none | kept | missed
+                     ─► view():  the case plus how it stands right now, in every answer and event
+                     ─► waiting_order(): due first, then longest waiting; no deadline; finished
+```
+
+- `why_closed` asks for the holidays of one year at a time and refuses a year the data doesn't
+  cover. So a deadline that runs into January is checked against January's holidays.
+- The clock starts at `received_at`, or at the last REOPENED. It stops at RESOLVED or CLOSED. An
+  escalated case is still waiting.
+- The list's cursor names a place in ONE order. A cursor from "newest" is refused by "due first".
+- `examples.py` works out the times of the invented cases from now, so that `docket demo` shows
+  every state on any day. A test loads them on 20 days of a year.
+
+The reasons are in [ADR 003](docs/adr/003-deadlines-in-working-hours.md).
 
 ---
 
@@ -280,18 +309,42 @@ an `Authorization` header. It reconnects with exponential backoff and jitter, an
   edit from another device. Tabs keep the token in `sessionStorage` only, so two tabs can be two
   people.
 
-### Scaling past one process
+### Scaling to more than one server
 
-The feed is per process. With several API instances, each one's clients see only that
-instance's writes. Live updates would be incomplete, but no data would be lost, because the
-version checks live in the database. The `publish`/`subscribe` interface is the seam for a
-shared feed:
+Docket is deliberately single-server today: one API process, one change feed. This section
+is the plan for when one server is not enough, so the move is a known piece of work rather
+than a redesign.
 
-* **DynamoDB Streams** → a consumer that calls `publish` on every instance (or fans out through
-  a broker). Stream records carry the new image, which is exactly the `case` payload.
-* **Firestore** `on_snapshot` on the collection, per instance.
-* **Redis pub/sub** between instances, with the ring buffer moved to a Redis stream so
-  `Last-Event-ID` replay works across instances.
+**What already works across servers.** Concurrency control. Every write is conditional on the
+case version, and the *database* enforces it (a DynamoDB `ConditionExpression`, a Firestore
+transaction). Two servers writing the same case cannot lose an update. No change is needed.
+
+**What does not.** The live feed. Each server pushes only the changes made *through it*, so a
+browser connected to server A never hears about a write that went through server B until it
+reloads. Presence ("also here: bob") and `Last-Event-ID` replay are per server for the same
+reason. Data stays correct; only the live view would be incomplete.
+
+**The change.** Put a shared feed behind the existing `ChangeFeed.publish` / `subscribe`
+interface in `events.py`, so the API code does not change:
+
+| Option | How it works | Fits when |
+|:--|:--|:--|
+| **Redis** (recommended first step) | Every server publishes to and subscribes from one Redis channel. Move the replay buffer to a Redis Stream (`XADD` with a max length, `XRANGE` after the client's id), so `Last-Event-ID` replay works whichever server a client reconnects to. Keep presence in a Redis set with expiring members. | Any backend. One small managed Redis covers it. |
+| **DynamoDB Streams** | A stream consumer (Lambda or a poller) turns each item change into an event and fans it out, through Redis or SNS, to every server. The stream's new image is already the `case` payload. | You are on DynamoDB and want the database to be the only source of events, including writes made outside the API. |
+| **Firestore listeners** | Each server runs `on_snapshot` on the collection and publishes what it sees to its own clients. | You are on Firestore. No extra infrastructure; each listener costs reads. |
+
+**Deployment details that bite.**
+- Load balancers must not buffer `text/event-stream` responses. The API already sends
+  `X-Accel-Buffering: no` for nginx; check the idle timeout is above the 15-second heartbeat.
+- Sticky sessions are not needed once replay comes from the shared stream. Until then they
+  limit the damage, because a reconnecting client usually lands on the server that has its gap.
+- Event ids must come from the shared stream, not from a per-server counter, or replay ids from
+  different servers collide. The current `<epoch>:<seq>` format would become the Redis Stream id.
+
+**How to verify it.** Run two API processes behind a local proxy, point one browser at each,
+and repeat the two-window demo: a change made through either server must appear in both
+windows. `tests/unit/test_events.py` covers the replay and resync rules; the same tests should
+run against the Redis-backed feed.
 
 ---
 
@@ -412,6 +465,10 @@ class Settings(BaseSettings):
     admin_users: str = "admin"
     cors_origins: str = "http://localhost:3000"
 
+    desks: str = ""           # a JSON file with the offices; empty means desks.json
+    due_hours: float = 8      # the usual promise, in working hours
+    due_soon_hours: float = 4
+
     @property
     def admin_list(self) -> list[str]:
         return [u.strip() for u in self.admin_users.split(",") if u.strip()]
@@ -471,7 +528,7 @@ Storage contract tests run against the in-memory backend, DynamoDB (via moto), a
 
 ## Known Gaps
 
-1. **Two ADRs, not full coverage**: `docs/adr/` now records the storage abstraction (ADR-001) and the form-control CSS decision (ADR-002). Still unrecorded: soft delete vs hard delete, and the choice to ship without GSIs.
+1. **Three ADRs, not full coverage**: `docs/adr/` records the storage abstraction (ADR-001), the form-control CSS decision (ADR-002) and deadlines (ADR-003). Still unrecorded: soft delete vs hard delete, and the choice to ship without GSIs.
 2. **Firestore tests need credentials**: the contract runs against a real Firestore project when `CF_TEST_FIRESTORE_PROJECT` is set, and passed there; CI has no Google credentials, so it skips them.
 3. **No GSIs on DynamoDB**: Current implementation scans entire table on every list_cases(). GSIs for assignee, status, category would reduce query time from O(n) to O(log n).
 4. **Live sync is single-process**: the change feed lives in the API process, so with several instances each client sees only its own instance's writes. Version checks are unaffected because the database enforces them. See Concurrency and Live Sync for the shared-feed options.
@@ -480,4 +537,5 @@ Storage contract tests run against the in-memory backend, DynamoDB (via moto), a
 7. **No audit log export**: edit_history and status_history are stored per-case, but there's no `/api/audit` endpoint to query "all changes by user X in last 30 days" across all cases.
 8. **No rate limiting**: API has no throttling. A user can POST /api/cases 1000 times in 1 second. Production needs per-user rate limits (10 req/sec) via middleware.
 9. **Importing a file twice creates its cases twice.** Nothing compares an import with the cases already there.
-10. **No CloudFormation/Terraform**: Deploying to AWS relies on `setup.sh` to create the table. Missing: IaC templates for table + Lambda + API Gateway.
+10. **No message when a case becomes late.** It is red and on top of the list, and nothing more.
+11. **No CloudFormation/Terraform**: Deploying to AWS relies on `setup.sh` to create the table. Missing: IaC templates for table + Lambda + API Gateway.

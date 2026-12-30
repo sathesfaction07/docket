@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from functools import cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (
     AfterValidator,
@@ -24,6 +24,20 @@ class Status(StrEnum):
     ESCALATED = "ESCALATED"
     CLOSED = "CLOSED"
     REOPENED = "REOPENED"
+
+
+FINISHED = (Status.RESOLVED, Status.CLOSED)
+
+
+class Due(StrEnum):
+    """How a case stands with its deadline."""
+
+    LATE = "late"  # still open, and the moment has passed
+    SOON = "soon"  # still open, with few WORKING hours left
+    ON_TIME = "on_time"
+    NONE = "none"  # no office, so no promise
+    KEPT = "kept"  # finished in time
+    MISSED = "missed"  # finished too late
 
 
 VALID_TRANSITIONS = {
@@ -101,6 +115,7 @@ def _marketplaces(values: list[str]) -> list[str]:
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Category = Annotated[Text, AfterValidator(_known_category)]
+DueHours = Annotated[float, Field(gt=0, le=2000)]
 Marketplaces = Annotated[list[str], AfterValidator(_marketplaces)]
 
 
@@ -111,6 +126,12 @@ class CaseCreate(BaseModel):
     description: Text
     source: Text = "manual"
     gms: GMSInput = Field(default_factory=GMSInput)
+    # The office that answers for the case. Without one there is no deadline: none is guessed.
+    desk: Text | None = None
+    due_hours: DueHours | None = None
+    # When the case really came in, if not now. The clock starts then. Without a time zone it is
+    # the office's own time.
+    received_at: datetime | None = None
 
 
 class CaseUpdate(BaseModel):
@@ -124,6 +145,8 @@ class CaseUpdate(BaseModel):
     source: Text | None = None
     gms: GMSInput | None = None
     assignee: Text | None = None
+    desk: Text | None = None
+    due_hours: DueHours | None = None
 
 
 class StatusTransition(BaseModel):
@@ -146,6 +169,9 @@ class CaseFilters(BaseModel):
     description_contains: str | None = None
     created_after: str | None = None
     created_before: str | None = None
+    desk: str | None = None
+    due: list[Due] | None = None
+    sort: Literal["newest", "due"] = "newest"
     deleted: bool = False  # list the deleted cases instead of the live ones
     page_size: int = 50
     cursor: str | None = None
@@ -180,6 +206,12 @@ class Case(BaseModel):
     is_deleted: bool = False
     deleted_by: str | None = None
     deleted_at: str | None = None
+    # The promise. `due_at` is stored, not worked out again each time, so that a promise once made
+    # does not move when an office changes its hours. Every change to it is in edit_history.
+    desk: str | None = None
+    due_hours: float | None = None
+    due_at: str | None = None
+    received_at: str | None = None
     # Optimistic-concurrency counter. Every successful write increments it, and every write
     # is conditional on the version it read, so two people editing one case cannot silently
     # overwrite each other. Records written before this field existed load as version 1.

@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -39,6 +40,12 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    # Working time. `desks` is a JSON file with the offices and their opening hours; empty means
+    # the five examples in desks.json.
+    desks: str = ""
+    due_hours: float = Field(default=8, gt=0, le=2000)  # the promise, in working hours
+    due_soon_hours: float = Field(default=4, ge=0)  # "due soon" from this many working hours left
 
     log_level: str = "INFO"
 

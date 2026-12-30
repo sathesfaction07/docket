@@ -1,0 +1,7 @@
+{
+  "London": {"country": "GB", "region": "ENG", "zone": "Europe/London", "opens": "09:00", "closes": "17:00"},
+  "New York": {"country": "US", "region": "NY", "zone": "America/New_York", "opens": "09:00", "closes": "17:00"},
+  "Berlin": {"country": "DE", "region": "BE", "zone": "Europe/Berlin", "opens": "09:00", "closes": "17:00"},
+  "Tokyo": {"country": "JP", "zone": "Asia/Tokyo", "opens": "09:00", "closes": "18:00"},
+  "Cairo": {"country": "EG", "zone": "Africa/Cairo", "opens": "09:00", "closes": "17:00", "days": "Sun Mon Tue Wed Thu"}
+}

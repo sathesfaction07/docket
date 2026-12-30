@@ -1,10 +1,11 @@
 import base64
-import binascii
+import json
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
-from ..models import Case, CaseFilters, Status
+from .. import deadlines
+from ..models import FINISHED, Case, CaseFilters, Due, Status
 
 
 class VersionConflictError(Exception):
@@ -43,6 +44,13 @@ class DashboardStats:
         self.high_value_open = kwargs.get("high_value_open", 0)
         self.by_status = kwargs.get("by_status", {})
         self.by_category = kwargs.get("by_category", {})
+        self.late = kwargs.get("late", 0)
+        self.due_soon = kwargs.get("due_soon", 0)
+        self.no_deadline = kwargs.get("no_deadline", 0)  # open cases without an office
+        self.kept = kwargs.get("kept", 0)
+        self.missed = kwargs.get("missed", 0)
+        # The longest real wait among the deadlines that were KEPT. "100% on time" hides it.
+        self.longest_kept_wait_hours = kwargs.get("longest_kept_wait_hours", 0)
 
 
 def matches(case: Case, filters: CaseFilters) -> bool:
@@ -63,36 +71,50 @@ def matches(case: Case, filters: CaseFilters) -> bool:
         and contains(filters.description_contains, case.description)
         and (not filters.created_after or case.created_at >= filters.created_after)
         and (not filters.created_before or case.created_at <= filters.created_before)
+        and (not filters.desk or (case.desk or "").lower() == filters.desk.lower())
+        and (not filters.due or deadlines.state(case) in filters.due)
     )
 
 
-def _position(case: Case) -> tuple[str, str]:
-    return case.created_at, case.case_id
+def _position(case: Case, sort: str) -> list:
+    if sort == "due":
+        return list(deadlines.waiting_order(case))
+    return [case.created_at, case.case_id]
 
 
-def parse_cursor(cursor: str) -> tuple[str, str]:
+def parse_cursor(cursor: str, sort: str = "newest") -> list:
     """Raises ValueError for anything that is not a cursor this module made."""
     try:
-        created_at, sep, case_id = base64.urlsafe_b64decode(cursor).decode().partition("|")
-    except (binascii.Error, UnicodeDecodeError) as e:
+        found = json.loads(base64.urlsafe_b64decode(cursor))
+    except ValueError as e:
         raise ValueError("not a cursor from an earlier page") from e
-    if not sep:
+    kinds = {"due": [(int,), (int, float), (int, float), (str,)], "newest": [(str,), (str,)]}[sort]
+    if (
+        not isinstance(found, list)
+        or len(found) != len(kinds)
+        or not all(isinstance(v, k) for v, k in zip(found, kinds, strict=True))
+    ):
         raise ValueError("not a cursor from an earlier page")
-    return created_at, case_id
+    return found
 
 
 def make_page(cases: Iterable[Case], filters: CaseFilters) -> CasePage:
-    """Newest first. The cursor names the last case shown, not a row number: with a number,
-    a case created between two pages pushed one case onto both of them."""
-    found = sorted((c for c in cases if matches(c, filters)), key=_position, reverse=True)
+    """Newest first, or due first. The cursor names the last case shown, not a row number: with a
+    number, a case created between two pages pushed one case onto both of them."""
+
+    def position(case: Case) -> list:
+        return _position(case, filters.sort)
+
+    newest = filters.sort == "newest"
+    found = sorted((c for c in cases if matches(c, filters)), key=position, reverse=newest)
     rest = found
     if filters.cursor:
-        after = parse_cursor(filters.cursor)
-        rest = [c for c in found if _position(c) < after]
+        after = parse_cursor(filters.cursor, filters.sort)
+        rest = [c for c in found if (position(c) < after if newest else position(c) > after)]
     items = rest[: filters.page_size]
     cursor = None
     if len(items) < len(rest):
-        cursor = base64.urlsafe_b64encode("|".join(_position(items[-1])).encode()).decode()
+        cursor = base64.urlsafe_b64encode(json.dumps(position(items[-1])).encode()).decode()
     return CasePage(items=items, cursor=cursor, total=len(found))
 
 
@@ -101,7 +123,7 @@ def make_stats(cases: Iterable[Case]) -> DashboardStats:
     cases = [c for c in cases if not c.is_deleted]
     today = datetime.now(UTC).strftime("%Y-%m-%d")
     # An escalated case still has to be closed by somebody, so it is open.
-    open_cases = [c for c in cases if c.status not in (Status.RESOLVED, Status.CLOSED)]
+    open_cases = [c for c in cases if c.status not in FINISHED]
     by_status: dict[str, int] = {}
     by_category: dict[str, int] = {}
     for c in cases:
@@ -113,6 +135,11 @@ def make_stats(cases: Iterable[Case]) -> DashboardStats:
         moves = [h["timestamp"] for h in c.status_history if h.get("to") == Status.RESOLVED]
         return moves[-1] if moves else c.updated_at
 
+    now = datetime.now(UTC)
+    by_deadline: dict[Due, list[Case]] = {state: [] for state in Due}
+    for c in cases:
+        by_deadline[deadlines.state(c, now)].append(c)
+
     return DashboardStats(
         total_open=len(open_cases),
         high_value_open=sum(c.gms.is_high_value for c in open_cases),
@@ -122,6 +149,15 @@ def make_stats(cases: Iterable[Case]) -> DashboardStats:
         created_today=sum(c.created_at.startswith(today) for c in cases),
         by_status=by_status,
         by_category=by_category,
+        late=len(by_deadline[Due.LATE]),
+        due_soon=len(by_deadline[Due.SOON]),
+        no_deadline=sum(c.status not in FINISHED for c in by_deadline[Due.NONE]),
+        kept=len(by_deadline[Due.KEPT]),
+        missed=len(by_deadline[Due.MISSED]),
+        longest_kept_wait_hours=max(
+            (deadlines.view(c, now)["deadline"]["waited_hours"] for c in by_deadline[Due.KEPT]),
+            default=0,
+        ),
     )
 
 

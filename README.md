@@ -1,20 +1,67 @@
 # Docket
 
-Case lifecycle management for compliance operations. Tracks products through investigation states, adds up the four-week sales figures a person or a file enters (T4W GMS) to flag high-value listings, enforces per-user ownership (admin vs user) with each request identified by its own bearer token, and keeps every open browser in sync: changes are pushed live, and concurrent edits are version-checked so none is silently lost. Storage switches at runtime between DynamoDB (AWS), Firestore (Google Cloud), and an in-memory backend that needs no cloud account.
+**Which of our cases is really late, when the people who answer them sit in different countries?**
 
-**Engagement readout:** [ENGAGEMENT.md](ENGAGEMENT.md) describes how this would be scoped, proven and rolled out for a customer, including what is not yet measured.
+A case that comes in at London on the Thursday before Easter at 17:00, with an answer promised within 8 working hours, is due on Tuesday at 17:00. In Tokyo it is due on Friday at 16:00. A spreadsheet that adds a day gets both wrong. Docket is a tracker for product safety cases that several people work on at once. It knows when each office is open, puts what is due first on top, and never makes up a deadline it can't work out.
 
----
+## Try It
 
-## The Problem
+You need Python 3.11 or newer. No cloud account and no key.
 
-A compliance team handles hundreds of product cases weekly. Each case has a product, a category, marketplace exposure, and financial significance (some products generate $50K/month in sales — those need priority). Cases move through states: someone creates it, someone investigates, someone resolves or escalates. Multiple people work simultaneously. The current workflow: a shared spreadsheet with no access control, no audit trail, no real-time sync, and manual GMS lookups.
+```bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -e .
+docket demo
+```
 
----
+Open `http://localhost:8000` and sign in as `alice`, `bob` or `carol` (the admin). The six cases are invented. Use two browser windows to see a change arrive in the other one. (The page loads React and its styles from the internet.)
 
-## How It Works
+Or only ask when something is due:
 
-**Case creation:** User fills in product ID, selects category from a searchable 74-category dropdown (a general marketplace product taxonomy), picks marketplaces, describes the issue, and enters GMS components. The system computes T4W GMS live:
+```bash
+docket due London 8 --from "2026-04-02 17:00"
+```
+
+```
+London is open Mon-Fri 09:00-17:00, Europe/London
+It came in  Thu 2 Apr 2026, 17:00
+It is due   Tue 7 Apr 2026, 17:00
+8 working hours, 120 hours by the clock
+  closed Fri 3 Apr: Good Friday
+  closed Sat 4 Apr: weekend
+  closed Sun 5 Apr: weekend
+  closed Mon 6 Apr: Easter Monday
+```
+
+## How Deadlines Work
+
+| | |
+|---|---|
+| **The clock** | Runs only while the office that answers for the case is open. It starts when the case came in, which can be before somebody typed it in |
+| **"Due soon"** | Counts working hours. On Friday at 17:00, a case due on Monday at 10:00 is one hour away, not 65 |
+| **What to do first** | What is due first. Everything that comes in while the office is closed is due at the same moment, so of those the one that has waited longest goes first |
+| **Handing over** | Giving a case to another office doesn't move its deadline. Somebody was promised that moment |
+| **Changing it** | Only an admin can change the promise, and never on a finished case. Every change is in the case's history |
+| **Opening again** | Starts a new clock. The history keeps the old deadline and whether it was missed |
+| **No guessing** | A case without an office has no deadline and is counted as such. A year without holiday data is refused, because it would look like a year without holidays |
+
+**"On time" can still mean a long wait.** Next to the share of deadlines kept, Docket shows the longest wait among them by the clock. In the Easter example that is 5 days for a promise of 8 hours. The number that reports usually show would say 100%.
+
+**Your own offices** go in a JSON file named by `CF_DESKS`. [desks.json](src/case_forge/desks.json) has five examples:
+
+```json
+{
+  "Cairo": {"country": "EG", "zone": "Africa/Cairo", "opens": "09:00", "closes": "17:00", "days": "Sun Mon Tue Wed Thu"},
+  "Leeds": {"country": "GB", "region": "ENG", "zone": "Europe/London", "closed_on": {"2026-12-24": "Christmas party"}}
+}
+```
+
+A country whose regions have their own holidays needs a region: Great Britain has 7 holidays in 2026, England 9 and Scotland 11. Docket refuses the file until you name one.
+
+## How Cases Work
+
+**Sales decide what is high value.** A person or a file enters the figures of the last four weeks, and the server adds them up:
 
 ```
 GMS = (shipped_units × unit_price) + shipping_charge + gift_wrap_charge 
@@ -47,7 +94,7 @@ Every transition is recorded: who, when, from what state to what state.
 - Notes are append-only (no editing/deleting past notes)
 - Every field edit is tracked: old value, new value, who changed it, when
 
-**Search:** All cases are searchable by any combination of: Product ID (partial), Assignee, Category, Marketplace, Status, High Value flag, Description (contains). Filters combine with AND logic. The page shows the newest 50 cases, says how many there are, and loads more on request; the export uses the same filters and holds every match.
+**Search:** All cases are searchable by any combination of: Product ID (partial), Assignee, Category, Marketplace, Status, High Value flag, Description (contains), Office, Deadline. Filters combine with AND logic. The page shows 50 cases, says how many there are, and loads more on request; the export uses the same filters and holds every match.
 
 **What is refused:** an empty product ID, description or marketplace, a category that is not in the list, negative units, prices or charges. An import saves the good rows and names each refused row by its line in the file. Importing the same file twice creates the cases twice.
 
@@ -100,52 +147,15 @@ The UI pins an edit to the version it **started** from, not the version on scree
 └───────────────────────┘  └───────────────────────┘  └──────────────┘
 ```
 
-Docket runs as **one API server** today. The design already allows more; see [Scaling to more than one server](#scaling-to-more-than-one-server).
+Docket runs as **one API server** today. The design already allows more; see [ARCHITECTURE.md](ARCHITECTURE.md#scaling-to-more-than-one-server).
 
----
-
-## Scaling to more than one server
-
-Docket is deliberately single-server today: one API process, one change feed. This section
-is the plan for when one server is not enough, so the move is a known piece of work rather
-than a redesign.
-
-**What already works across servers.** Concurrency control. Every write is conditional on the
-case version, and the *database* enforces it (a DynamoDB `ConditionExpression`, a Firestore
-transaction). Two servers writing the same case cannot lose an update. No change is needed.
-
-**What does not.** The live feed. Each server pushes only the changes made *through it*, so a
-browser connected to server A never hears about a write that went through server B until it
-reloads. Presence ("also here: bob") and `Last-Event-ID` replay are per server for the same
-reason. Data stays correct; only the live view would be incomplete.
-
-**The change.** Put a shared feed behind the existing `ChangeFeed.publish` / `subscribe`
-interface in `events.py`, so the API code does not change:
-
-| Option | How it works | Fits when |
-|:--|:--|:--|
-| **Redis** (recommended first step) | Every server publishes to and subscribes from one Redis channel. Move the replay buffer to a Redis Stream (`XADD` with a max length, `XRANGE` after the client's id), so `Last-Event-ID` replay works whichever server a client reconnects to. Keep presence in a Redis set with expiring members. | Any backend. One small managed Redis covers it. |
-| **DynamoDB Streams** | A stream consumer (Lambda or a poller) turns each item change into an event and fans it out, through Redis or SNS, to every server. The stream's new image is already the `case` payload. | You are on DynamoDB and want the database to be the only source of events, including writes made outside the API. |
-| **Firestore listeners** | Each server runs `on_snapshot` on the collection and publishes what it sees to its own clients. | You are on Firestore. No extra infrastructure; each listener costs reads. |
-
-**Deployment details that bite.**
-- Load balancers must not buffer `text/event-stream` responses. The API already sends
-  `X-Accel-Buffering: no` for nginx; check the idle timeout is above the 15-second heartbeat.
-- Sticky sessions are not needed once replay comes from the shared stream. Until then they
-  limit the damage, because a reconnecting client usually lands on the server that has its gap.
-- Event ids must come from the shared stream, not from a per-server counter, or replay ids from
-  different servers collide. The current `<epoch>:<seq>` format would become the Redis Stream id.
-
-**How to verify it.** Run two API processes behind a local proxy, point one browser at each,
-and repeat the two-window demo: a change made through either server must appear in both
-windows. `tests/unit/test_events.py` covers the replay and resync rules; the same tests should
-run against the Redis-backed feed.
+**Engagement readout:** [ENGAGEMENT.md](ENGAGEMENT.md) describes how this would be scoped, proven and rolled out for a customer, including what is not yet measured.
 
 ---
 
 ## Running
 
-No cloud account needed to try it:
+`docket demo` starts everything with examples. To run the parts yourself, still without a cloud account:
 
 ```bash
 pip install -e ".[dev]"
@@ -186,7 +196,19 @@ Every `/api` call needs `-H "Authorization: Bearer $TOKEN"` (omitted below for b
 curl -X POST localhost:8000/api/cases -H "Content-Type: application/json" \
   -d '{"product_id":"SKU-001","category":"Toys & Games","marketplace":["US","CA"],"description":"Missing CPSIA cert","gms":{"shipped_units":200,"unit_price":14.99}}'
 
+# With a deadline: 8 working hours at the Tokyo office, from when it really came in
+curl -X POST localhost:8000/api/cases -H "Content-Type: application/json" \
+  -d '{"product_id":"SKU-002","category":"Electronics","marketplace":["JP"],"description":"No safety mark","desk":"Tokyo","due_hours":8,"received_at":"2026-12-28T17:30"}'
+
+# When would it be due, and why?
+curl "localhost:8000/api/deadline?desk=London&hours=8&received_at=2026-04-02T17:00"
+
+# The offices, and which are open now
+curl localhost:8000/api/desks
+
 # Search (combinable filters). The response's as_of_event is the feed position it reflects.
+# sort=due puts first what is due first; due= takes late, soon, on_time, none, kept, missed.
+curl "localhost:8000/api/cases?sort=due&due=late,soon&desk=London"
 curl "localhost:8000/api/cases?status=NEW,IN_PROGRESS&is_high_value=true&category=Electronics"
 
 # Update (owner or admin). 409 with the current case if it moved past v3.
@@ -223,6 +245,19 @@ curl localhost:8000/api/stats
 
 ---
 
+## Limits
+
+- **Nobody gets a message.** A late case is red and on top of the list, but Docket sends no e-mail.
+- **Holidays come from the [holidays](https://pypi.org/project/holidays/) package.** A day off that a government announces later is missing until you update it. Days that depend on the moon are estimates. Your company's own days off you have to enter.
+- **An office has one set of hours for all its days.** No lunch break, no short Fridays, no night shifts over midnight.
+- **Changing an office's hours doesn't move deadlines already promised.**
+- **The list reads every case on each request.** Fine for thousands of cases, not for millions. With a cloud database, an open page asks again every five minutes, and that costs reads.
+- **One server.** With two, the live updates would be incomplete. The plan is in [ARCHITECTURE.md](ARCHITECTURE.md#scaling-to-more-than-one-server).
+- **Tokens stand in for a real sign-in.** Put your company's sign-in in front before real use.
+- **The deadlines have not been tried by a real team.** All examples are invented.
+
+---
+
 ## Testing
 
 ```bash
@@ -237,6 +272,7 @@ pytest tests/ --cov=src
 | `test_backends.py` | The storage contract, run against the in-memory backend **and** DynamoDB (via moto, which evaluates condition expressions): version increments, stale writes refused with the current case, no upserts, legacy items without a version, and the high-value filter and count |
 | `test_events.py` | The feed: replay of exactly the missed events, resync on restart or eviction, backpressure, heartbeats, presence, cross-thread publishing |
 | `test_found_by_reading.py` | The faults in "Found later" below |
+| `test_deadlines.py` | Known dates around Easter, Christmas, New Year and 4 July; 200 random arrivals checked against counting every quarter of an hour; clock changes; who may change a promise |
 | `test_live_api.py` | Multi-user behaviour through HTTP: ETags and `If-Match`, deterministic races injected between read and write, real threaded contention with a control run, and the event each write announces |
 
 Firestore runs the same contract against a real project when `CF_TEST_FIRESTORE_PROJECT` is set (each test uses a fresh collection and deletes it); CI has no Google credentials, so it skips them. The first real run found that every list query failed on a fresh database: the query sorted with `order_by(created_at)`, which Firestore only allows with a composite index per filter combination, and none were shipped. Listing now sends only equality filters to Firestore and sorts and pages in Python, so it works on any new database with nothing to deploy.
@@ -271,6 +307,9 @@ Firestore runs the same contract against a real project when `CF_TEST_FIRESTORE_
 | `CF_ADMIN_USERS` | `admin` | Comma-separated users with full access |
 | `CF_API_TOKENS` | (empty) | Comma-separated `token:user` pairs; each request's user comes from its bearer token |
 | `CF_LOCAL_USER` | (empty) | Single-user local mode: requests with no token act as this user. Loopback only |
+| `CF_DESKS` | (empty) | A JSON file with your offices. Empty: the five examples |
+| `CF_DUE_HOURS` | `8` | The usual promise, in working hours |
+| `CF_DUE_SOON_HOURS` | `4` | From how many working hours left a case counts as due soon |
 | `CF_CORS_ORIGINS` | `http://localhost:3000` | Comma-separated origins allowed to call the API |
 
 ---
@@ -280,6 +319,10 @@ Firestore runs the same contract against a real project when `CF_TEST_FIRESTORE_
 **DynamoDB/Firestore instead of PostgreSQL**
 
 Cases are document-shaped (nested GMS components, arrays of notes, arrays of status history). The access patterns are: get by ID, query by status, query by assignee, filter by category. These could be served by DynamoDB indexes or Firestore composite indexes later; today both backends read every matching case and sort in Python, which is fine for thousands of cases. No joins, no transactions across tables, no complex aggregations that need SQL. The tradeoff: full-text search on description isn't native to either — I handle it client-side after filtering by structured fields. At <10K active cases, this is fast enough.
+
+**The deadline is stored, not worked out each time**
+
+A promise is a fact about the past: "we said Tuesday 17:00". If Docket worked it out anew on every look, a changed opening hour or a newer list of holidays would move promises that were already made, and could turn a missed one into a kept one. So the moment is stored with the case, and how much working time is left is worked out fresh. More in [ADR 003](docs/adr/003-deadlines-in-working-hours.md).
 
 **Soft delete instead of hard delete**
 
@@ -305,4 +348,4 @@ An associate writes "Contacted merchant at 2pm, they confirmed will send cert by
 
 ## Stack
 
-FastAPI, boto3 (DynamoDB), google-cloud-firestore (optional), Pydantic, React 18 + Tailwind.
+FastAPI, boto3 (DynamoDB), google-cloud-firestore (optional), Pydantic, holidays, React 18 + Tailwind.

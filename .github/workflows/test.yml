@@ -78,6 +78,17 @@ jobs:
           print("  admin_list parses the string auth.py depends on")
           PY
 
+      - name: The commands a newcomer types
+        run: |
+          docket due London 8 --from "2026-04-02 17:00" | grep -q "It is due   Tue 7 Apr 2026, 17:00"
+          docket desks | grep -q "Sun-Thu 09:00-17:00, Africa/Cairo"
+          docket demo --port 8123 &
+          for _ in $(seq 20); do curl -sf localhost:8123/health && break; sleep 1; done
+          curl -sf localhost:8123/ | grep -q 'content="http://localhost:8123"'
+          curl -sf "localhost:8123/api/cases?due=late" -H "Authorization: Bearer alice" \
+            | grep -q SKU-90001
+          kill %1
+
       - name: Status is a StrEnum, so it serialises as its own value
         run: |
           python - <<'PY'

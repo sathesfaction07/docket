@@ -13,7 +13,7 @@ import pytest
 
 from case_forge.database.base import VersionConflictError
 from case_forge.database.memory import MemoryBackend
-from case_forge.models import GMS, Case, CaseFilters, Status
+from case_forge.models import GMS, Case, CaseFilters, Due, Status
 
 moto = pytest.importorskip("moto")
 
@@ -261,3 +261,25 @@ class TestListing:
         page = backend.list_cases(CaseFilters(created_after="2026-01-02",
                                               created_before="2026-01-04T23:59:59+00:00"))
         assert sorted(c.product_id for c in page.items) == ["L2", "L3", "L4"]
+
+
+class TestDeadlines:
+    def test_every_backend_lists_what_is_due_first(self, backend):
+        def add(name, came_in, **overrides):
+            backend.create_case(make_case(
+                product_id=name, received_at=came_in, due_hours=7.5, desk="London", **overrides
+            ))
+
+        add("second", "2026-03-10T10:00:00+00:00", due_at="2026-03-11T10:00:00+00:00")
+        add("first", "2026-03-10T09:00:00+00:00", due_at="2026-03-10T16:30:00+00:00")
+        add("never", "2026-03-01T09:00:00+00:00")
+        page = backend.list_cases(CaseFilters(sort="due", page_size=2))
+        assert [c.product_id for c in page.items] == ["first", "second"]
+        rest = backend.list_cases(CaseFilters(sort="due", page_size=2, cursor=page.cursor))
+        assert [c.product_id for c in rest.items] == ["never"]
+        late = backend.list_cases(CaseFilters(due=[Due.LATE], desk="london"))
+        assert late.total == 2
+
+        changed = backend.update_case(page.items[0].case_id, {"due_hours": 12.5}, 1)
+        assert changed.due_hours == 12.5
+        assert (backend.get_stats().late, backend.get_stats().no_deadline) == (2, 1)

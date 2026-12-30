@@ -22,6 +22,7 @@ Sitting with the team showed that the ask was the visible half of the problem:
 | Two analysts often open the same case within minutes | Concurrent edits are normal, not an edge case. A tracker that writes "last save wins" would lose work silently, exactly like the spreadsheet does today |
 | Priority is set by hand from a sales lookup | The high-value flag has to be computed on the server from its components, or it can be gamed from the browser |
 | Notes are evidence in later disputes | Notes must be append-only, and product IDs immutable, or the audit trail stops meaning anything |
+| "Within one working day" means something else in London, Tokyo and Cairo, and nobody agrees which cases are late | The deadline has to follow the office that answers: its hours, time zone and holidays |
 | The team is split across AWS and Google Cloud accounts | Storage has to be swappable without touching the application |
 
 **What was deliberately not built:** SSO integration (bearer tokens per user stand in for it and
@@ -35,6 +36,8 @@ needed at one team's scale).
   with replay after a dropped connection and a forced resync when replay is impossible.
 - Optimistic concurrency on every write (`If-Match` / ETag), enforced by the database: a DynamoDB
   `ConditionExpression`, a Firestore transaction, or a locked compare in memory.
+- Deadlines in the working hours of each office, with what is due first on top, and the longest
+  real wait shown next to the share of deadlines kept.
 - Three storage backends behind one contract, switched by one environment variable.
 
 ## Proof that it works
@@ -43,6 +46,7 @@ needed at one team's scale).
 |:--|:--|:--|
 | No concurrent note is lost | **Measured:** 8 threads add 24 notes to one case. With version checks every `200` has its note stored. A control run against a backend that ignores versions returns `200` for all 24 and still loses notes (17 of 24 in the run that set the bounds) | `pytest tests/unit/test_live_api.py` |
 | The storage contract holds on every backend | The same contract tests run on memory, DynamoDB (moto evaluates condition expressions) and real Firestore | `pytest tests/unit/test_backends.py`; set `CF_TEST_FIRESTORE_PROJECT` for Firestore |
+| Deadlines are right around weekends, holidays and clock changes | Known dates, and 200 random arrivals in five offices compared with counting every quarter of an hour | `pytest tests/unit/test_deadlines.py` |
 | A dropped browser never shows a stale screen | Replay of exactly the missed events, resync on restart or buffer eviction | `pytest tests/unit/test_events.py` |
 | Nobody can act as someone else | Missing, forged and cross-user tokens are refused | `pytest tests/unit/test_identity.py` |
 
@@ -68,6 +72,8 @@ early:
 
 - **Identity:** bearer tokens are per user but issued by configuration. Production needs the
   customer's identity provider in front (OIDC through IAP or an API gateway).
+- **Working hours are an agreement.** The customer has to confirm the offices, their hours and
+  their own days off before anybody is measured by them. The five offices in the box are examples.
 - **One server:** the live feed is per process. The README's scaling section describes the move to
   a shared Redis stream, which is the next piece of work if the team grows.
 - **Listing reads all matches per page.** Correct and fast at thousands of cases; at much larger

@@ -59,6 +59,24 @@ function filterParams(filters) {
     Object.entries(filters).forEach(([k, v]) => { if (v) params.set(k, v); });
     return params;
 }
+// -- deadlines -----------------------------------------------------------------------
+// Worked out by the server, in the working hours of the office that answers for the case.
+const DUE_LABEL = { late: "Late", soon: "Due soon", on_time: "On time", none: "No deadline", kept: "Kept", missed: "Missed" };
+function hoursText(h) {
+    if (h >= 72) return `${Math.round(h / 24)} days`;
+    const minutes = Math.round(h * 60);
+    if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+    const rounded = Math.round(h * 10) / 10;
+    return `${rounded} hour${rounded === 1 ? "" : "s"}`;
+}
+function dueText(c) {
+    const d = c.deadline;
+    const when = d.local ? `${d.local} in ${c.desk}` : `${c.due_at?.slice(0, 16).replace("T", " ")} UTC`;
+    if (d.state === "late") return `Late: was due ${when}`;
+    if (d.state === "soon" || d.state === "on_time") return `Due ${when}${d.hours_left === null ? "" : `, ${hoursText(d.hours_left)} of working time left`}`;
+    if (d.state === "none") return "No deadline: no office has this case";
+    return `${DUE_LABEL[d.state]} its deadline, after ${hoursText(d.waited_hours)} by the clock`;
+}
 const ifMatch = c => ({ "If-Match": `"v${c.version}"` });
 
 // -- live feed -----------------------------------------------------------------------
@@ -184,7 +202,8 @@ function Workspace({ onSwitchUser }) {
     const [users, setUsers] = useState([]);
     const [stats, setStats] = useState(null);
     const [me, setMe] = useState(null);
-    const [filters, setFilters] = useState({});
+    const [filters, setFilters] = useState({ sort: "due" });
+    const [desks, setDesks] = useState([]);
     const [selectedId, setSelectedId] = useState(null);
     const [selectedCase, setSelectedCase] = useState(null);
     const [selectedNotice, setSelectedNotice] = useState(null);
@@ -209,6 +228,7 @@ function Workspace({ onSwitchUser }) {
         get(`/api/me`).then(m => { meRef.current = m; setMe(m); }).catch(() => {});
         get(`/api/categories`).then(setCategories).catch(() => {});
         get(`/api/users`).then(d => setUsers(d.users)).catch(() => {});
+        get(`/api/desks`).then(setDesks).catch(() => {});
     }, []);
 
     const loadCases = useCallback(async (after = null) => {
@@ -231,6 +251,17 @@ function Workspace({ onSwitchUser }) {
     const loadStats = useCallback(() => apiFetch(`/api/stats`).then(r => (r.ok ? r.json() : null)).then(s => s && setStats(s)).catch(() => {}), []);
 
     useEffect(() => { loadCases(); }, [filters]);
+    // A case becomes late without anybody touching it, so nothing arrives to say so. Ask again at
+    // the next deadline on screen, and every five minutes for the hours that are left.
+    useEffect(() => {
+        const next = Math.min(...cases.filter(c => ["soon", "on_time"].includes(c.deadline?.state)).map(c => new Date(c.due_at) - Date.now() + 1000));
+        const timer = setTimeout(() => {
+            loadCases(); loadStats();
+            const open = selectedRef.current;
+            if (open) apiFetch(`/api/cases/${open}`).then(r => (r.ok ? r.json() : null)).then(c => c && c.case_id === selectedRef.current && setSelectedCase(prev => (prev && prev.version > c.version ? prev : c))).catch(() => {});
+        }, Math.min(300000, Math.max(1000, next)));
+        return () => clearTimeout(timer);
+    }, [cases]);
 
     // Coalesce bursts (an import, a busy minute) into one reload.
     function soon(key, fn, ms = 400) {
@@ -275,6 +306,7 @@ function Workspace({ onSwitchUser }) {
             setCases(cs => cs.map(c => (c.case_id === event.case_id && event.case.version > c.version ? event.case : c)));
             if (!mine) flash(event.case_id);
             // With a filter on, the change may have moved the case into or out of the list.
+            // With "due first", it may have moved it to another place.
             if (filterParams(filtersRef.current).toString()) soon("list", loadCases);
         } else if (event.type === "case.deleted") {
             setCases(cs => cs.filter(c => c.case_id !== event.case_id));
@@ -349,19 +381,28 @@ function Workspace({ onSwitchUser }) {
 
             <div className="pt-20">
                 {stats && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6 fade-in">
-                        <StatCard label="Open" value={stats.total_open} color="accent" />
-                        <StatCard label="Resolved Today" value={stats.resolved_today} color="green" />
-                        <StatCard label="Created Today" value={stats.created_today} color="blue" />
-                        <StatCard label="High Value Open" value={stats.high_value_open} color="gold" />
+                    <div className="mb-6 fade-in space-y-2">
+                        <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
+                            <StatCard label="Late" value={stats.late} color={stats.late ? "red" : "accent"} />
+                            <StatCard label="Due Soon" value={stats.due_soon} color="gold" />
+                            <StatCard label="Open" value={stats.total_open} color="accent" />
+                            <StatCard label="High Value Open" value={stats.high_value_open} color="gold" />
+                            <StatCard label="Created Today" value={stats.created_today} color="blue" />
+                            <StatCard label="Resolved Today" value={stats.resolved_today} color="green" />
+                        </div>
+                        <p className="text-[11px] text-slate-500">
+                            {stats.kept + stats.missed > 0 && <>Deadlines kept: {stats.kept} of {stats.kept + stats.missed}. </>}
+                            {stats.kept > 0 && <>The longest wait among those kept: {hoursText(stats.longest_kept_wait_hours)} by the clock. </>}
+                            {stats.no_deadline > 0 && <>{stats.no_deadline} open case{stats.no_deadline === 1 ? " has" : "s have"} no office, so no deadline.</>}
+                        </p>
                     </div>
                 )}
 
                 {view === "list" && (
                     <div className="fade-in space-y-4">
-                        <SearchBar filters={filters} setFilters={setFilters} categories={categories} />
+                        <SearchBar filters={filters} setFilters={setFilters} categories={categories} desks={desks} />
                         {listError && <div className="banner banner-error" role="alert"><span>{listError}</span><button onClick={() => loadCases()} className="btn-ghost">Try again</button></div>}
-                        {!listError && <p className="text-[11px] text-slate-500">{cases.length < total ? `Showing the newest ${cases.length} of ${total} cases` : `${total} case${total === 1 ? "" : "s"}`}</p>}
+                        {!listError && <p className="text-[11px] text-slate-500">{cases.length < total ? `Showing the ${filters.sort === "due" ? "first" : "newest"} ${cases.length} of ${total} cases` : `${total} case${total === 1 ? "" : "s"}`}</p>}
                         <div className="space-y-2">
                             {cases.map(c => (
                                 <div key={c.case_id} data-case={c.product_id} className={`card p-4 flex items-center justify-between cursor-pointer transition ${c.gms?.is_high_value ? "high-value" : ""} ${flashing[c.case_id] ? "flash" : ""}`} onClick={() => openCase(c)}>
@@ -369,6 +410,7 @@ function Workspace({ onSwitchUser }) {
                                         <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full status-${c.status.toLowerCase()}`}>{c.status}</span>
                                         <span className="text-sm font-mono text-slate-300">{c.product_id}</span>
                                         <span className="text-xs text-slate-500">{c.category}</span>
+                                        <span className={`text-[11px] due-${c.deadline.state}`} title={c.desk ? `Office: ${c.desk}` : ""}>{dueText(c)}</span>
                                     </div>
                                     <div className="flex items-center gap-4">
                                         {c.notes?.length > 0 && <span className="text-[10px] text-slate-500">{c.notes.length} note{c.notes.length === 1 ? "" : "s"}</span>}
@@ -388,6 +430,7 @@ function Workspace({ onSwitchUser }) {
                     <CaseDetail
                         c={selectedCase}
                         users={users}
+                        desks={desks}
                         notice={selectedNotice}
                         clearNotice={() => setSelectedNotice(null)}
                         canModify={canModify(selectedCase)}
@@ -400,7 +443,7 @@ function Workspace({ onSwitchUser }) {
                 )}
 
                 {view === "create" && (
-                    <CreateForm categories={categories} onCreated={() => { setView("list"); loadCases(); loadStats(); }} />
+                    <CreateForm categories={categories} desks={desks} onCreated={() => { setView("list"); loadCases(); loadStats(); }} />
                 )}
 
                 {view === "import" && <ImportView onDone={() => { setView("list"); loadCases(); loadStats(); }} />}
@@ -410,7 +453,7 @@ function Workspace({ onSwitchUser }) {
 }
 
 function StatCard({ label, value, color }) {
-    const colorMap = { accent: "text-accent", green: "text-green-400", blue: "text-blue-400", gold: "text-amber-400" };
+    const colorMap = { accent: "text-accent", green: "text-green-400", blue: "text-blue-400", gold: "text-amber-400", red: "text-red-400" };
     return (
         <div className="card p-4 text-center">
             <div className={`text-2xl font-bold ${colorMap[color] || "text-white"}`}>{value}</div>
@@ -420,7 +463,7 @@ function StatCard({ label, value, color }) {
 }
 
 // Every box shows the filter that is really on, also after coming back from another view.
-function SearchBar({ filters, setFilters, categories }) {
+function SearchBar({ filters, setFilters, categories, desks }) {
     const box = "px-3 py-1.5 text-xs";
     const field = key => ({ value: filters[key] || "", onChange: e => setFilters(f => ({ ...f, [key]: e.target.value })) });
     return (
@@ -437,6 +480,19 @@ function SearchBar({ filters, setFilters, categories }) {
                 <option value="">All Status</option>
                 {ALL_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
             </select>
+            <select aria-label="Office" className={box} {...field("desk")}>
+                <option value="">All offices</option>
+                {desks.map(d => <option key={d.name} value={d.name}>{d.name}</option>)}
+            </select>
+            <select aria-label="Deadline" className={box} {...field("due")}>
+                <option value="">Any deadline</option>
+                <option value="late,soon">Late or due soon</option>
+                {Object.entries(DUE_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+            <select aria-label="Order" className={box} {...field("sort")}>
+                <option value="due">Due first</option>
+                <option value="newest">Newest first</option>
+            </select>
             <label className="flex items-center gap-1 text-[11px] text-slate-400">
                 <input type="checkbox" className="accent-amber-400" checked={!!filters.is_high_value} onChange={e => setFilters(f => ({ ...f, is_high_value: e.target.checked || undefined }))} />
                 High Value Only
@@ -445,7 +501,7 @@ function SearchBar({ filters, setFilters, categories }) {
     );
 }
 
-function CaseDetail({ c, users, notice, clearNotice, canModify, onChanged, onBack }) {
+function CaseDetail({ c, users, desks, notice, clearNotice, canModify, onChanged, onBack }) {
     const [noteText, setNoteText] = useState("");
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState(c.description);
@@ -495,7 +551,7 @@ function CaseDetail({ c, users, notice, clearNotice, canModify, onChanged, onBac
 
     // The buttons render from the live case, so the version on screen is the one decided on.
     const transition = to => send(`/api/cases/${c.case_id}/status`, { method: "POST", body: JSON.stringify({ new_status: to }) }, { version: c.version });
-    const handOver = to => send(`/api/cases/${c.case_id}`, { method: "PATCH", body: JSON.stringify({ assignee: to }) }, { version: c.version });
+    const change = fields => send(`/api/cases/${c.case_id}`, { method: "PATCH", body: JSON.stringify(fields) }, { version: c.version });
     async function addNote() {
         if (!noteText.trim()) return;
         if (await send(`/api/cases/${c.case_id}/notes`, { method: "POST", body: JSON.stringify({ text: noteText }) }, { version: null })) setNoteText("");
@@ -562,10 +618,23 @@ function CaseDetail({ c, users, notice, clearNotice, canModify, onChanged, onBac
                     </div>
                 )}
 
-                <div className="grid grid-cols-3 gap-4 text-[11px]">
+                <div className="text-[12px] space-y-1">
+                    <p className={`due-${c.deadline.state}`}>{dueText(c)}</p>
+                    {["late", "soon", "on_time"].includes(c.deadline.state) && <p className="text-[11px] text-slate-500">Promised within {hoursText(c.due_hours)} of working time. Waiting for {hoursText(c.deadline.waited_hours)} by the clock.</p>}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-[11px]">
+                    <div><span className="text-slate-500">Office:</span>{" "}
+                        {canModify && desks.length > 0 ? (
+                            <select aria-label="Office" disabled={busy} value={c.desk || ""} title="Handing a case over does not move its deadline" onChange={e => e.target.value && change({ desk: e.target.value })}>
+                                {!c.desk && <option value="">Choose…</option>}
+                                {[...new Set([...(c.desk ? [c.desk] : []), ...desks.map(d => d.name)])].map(d => <option key={d} value={d}>{d}</option>)}
+                            </select>
+                        ) : <span className="text-slate-300">{c.desk || "none"}</span>}
+                    </div>
                     <div><span className="text-slate-500">Assignee:</span>{" "}
                         {canModify && users.length > 1 ? (
-                            <select aria-label="Assignee" disabled={busy} value={c.assignee} onChange={e => handOver(e.target.value)}>
+                            <select aria-label="Assignee" disabled={busy} value={c.assignee} onChange={e => change({ assignee: e.target.value })}>
                                 {[...new Set([c.assignee, ...users])].map(u => <option key={u} value={u}>{u}</option>)}
                             </select>
                         ) : <span className="text-slate-300">{c.assignee}</span>}
@@ -631,8 +700,25 @@ function CaseDetail({ c, users, notice, clearNotice, canModify, onChanged, onBac
     );
 }
 
-function CreateForm({ categories, onCreated }) {
+function CreateForm({ categories, desks, onCreated }) {
     const [form, setForm] = useState({ product_id: "", category: "", marketplace: "US", description: "", source: "manual", gms: {} });
+    const [promise, setPromise] = useState({ desk: "", due_hours: "8", received_at: "" });
+    const [preview, setPreview] = useState(null);
+    // Only what was filled in. An empty box is not a value.
+    const promised = promise.desk ? Object.fromEntries(Object.entries(promise).filter(([, v]) => v)) : {};
+    useEffect(() => {
+        setPreview(null);
+        if (!promise.desk) return;
+        let stale = false;
+        const params = new URLSearchParams({ desk: promise.desk });
+        if (promise.due_hours) params.set("hours", promise.due_hours);
+        if (promise.received_at) params.set("received_at", promise.received_at);
+        apiFetch(`/api/deadline?${params}`)
+            .then(async r => (r.ok ? r.json() : { error: await reason(r) }))
+            .then(p => { if (!stale) setPreview(p); })
+            .catch(() => { if (!stale) setPreview({ error: NO_SERVER }); });
+        return () => { stale = true; };
+    }, [promise]);
     const [catSearch, setCatSearch] = useState("");
     const [gmsTotal, setGmsTotal] = useState(0);
 
@@ -656,7 +742,7 @@ function CreateForm({ categories, onCreated }) {
         const resp = await apiFetch(`/api/cases`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...form, marketplace: form.marketplace.split(",") }),
+            body: JSON.stringify({ ...form, ...promised, marketplace: form.marketplace.split(",") }),
         });
         if (resp.ok) onCreated();
         else setError(await reason(resp));
@@ -691,6 +777,30 @@ function CreateForm({ categories, onCreated }) {
             <div>
                 <label className="text-[10px] uppercase tracking-wider text-slate-500 block mb-1">Description *</label>
                 <textarea value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} className="w-full bg-white/3 border border-white/8 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-accent/40 resize-none" />
+            </div>
+
+            <div>
+                <div className="grid grid-cols-3 gap-4">
+                    <label className="text-[10px] uppercase tracking-wider text-slate-500">Office that answers
+                        <select className="w-full mt-1 px-3 py-2 text-xs" value={promise.desk} onChange={e => setPromise(p => ({ ...p, desk: e.target.value }))}>
+                            <option value="">None: no deadline</option>
+                            {desks.map(d => <option key={d.name} value={d.name}>{d.name} ({d.hours})</option>)}
+                        </select>
+                    </label>
+                    <label className="text-[10px] uppercase tracking-wider text-slate-500">Within working hours
+                        <input type="number" min="0.5" step="0.5" className="w-full mt-1 px-3 py-2 text-xs" disabled={!promise.desk} value={promise.due_hours} onChange={e => setPromise(p => ({ ...p, due_hours: e.target.value }))} />
+                    </label>
+                    <label className="text-[10px] uppercase tracking-wider text-slate-500">Came in (that office's time; empty: now)
+                        <input type="datetime-local" className="w-full mt-1 px-3 py-2 text-xs" disabled={!promise.desk} value={promise.received_at} onChange={e => setPromise(p => ({ ...p, received_at: e.target.value }))} />
+                    </label>
+                </div>
+                {preview?.error && <p className="text-xs text-red-400 mt-2" role="alert">{preview.error}</p>}
+                {preview?.local && (
+                    <p className="text-xs text-slate-400 mt-2" data-testid="preview">
+                        Due <span className="text-accent">{preview.local}</span> in {preview.desk}. For whoever is waiting, {hoursText(preview.working_hours)} of working time take {hoursText(preview.wait_hours)}.
+                        {preview.closed.length > 0 && <> Closed: {preview.closed.join(", ")}.</>}
+                    </p>
+                )}
             </div>
 
             <div>
@@ -744,7 +854,7 @@ function ImportView({ onDone }) {
                 onDrop={e => { e.preventDefault(); e.dataTransfer.files[0] && handleUpload(e.dataTransfer.files[0]); }}>
                 <div className="text-accent text-2xl mb-2">⬆</div>
                 <p className="text-sm text-slate-300">Drop CSV or click to browse</p>
-                <p className="text-[10px] text-slate-500 mt-1">Columns: product_id, category, marketplace, description, shipped_units, unit_price, ...</p>
+                <p className="text-[10px] text-slate-500 mt-1">Columns: product_id, category, marketplace, description, shipped_units, unit_price, ... For a deadline also desk (the office), due_hours and received_at.</p>
             </div>
             <input ref={fileRef} type="file" accept=".csv" className="hidden" onChange={e => e.target.files[0] && handleUpload(e.target.files[0])} />
             {result && (
